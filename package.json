@@ -1,0 +1,59 @@
+{
+  "name": "awy",
+  "productName": "AWY",
+  "description": "Always With You · 常驻式桌面 AI 伙伴",
+  "author": "AWY",
+  "private": true,
+  "version": "0.1.0",
+  "main": "dist/main.js",
+  "engines": {
+    "node": ">=22.16.0"
+  },
+  "scripts": {
+    "start": "npm run build && electron .",
+    "build": "node scripts/build.mjs",
+    "check": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts",
+    "test:privacy": "npm run build && node scripts/privacy.mjs",
+    "test:desktop": "npm run build && node scripts/desktop.mjs",
+    "package": "npm run build && electron-builder --dir --publish never && node scripts/sign-local.mjs",
+    "test:companion": "npm run build && node scripts/companion-smoke.mjs --strict",
+    "test:package": "node scripts/desktop.mjs --packaged"
+  },
+  "build": {
+    "appId": "app.alwayswithyou.desktop",
+    "files": [
+      "dist/**/*",
+      "package.json"
+    ],
+    "directories": {
+      "output": "release"
+    },
+    "mac": {
+      "category": "public.app-category.lifestyle",
+      "icon": "assets/icon.png",
+      "identity": null,
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "开启麦克风后，用声音和 AWY 聊天，随时可以插话打断。"
+      }
+    },
+    "win": {
+      "icon": "assets/icon.png"
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2",
+    "lucide-react": "^1.91.0",
+    "playwright": "^1.66.0",
+    "prettier": "^3.10.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tsx": "^4.23.15",
+    "typescript": "5.9"
+  }
+}

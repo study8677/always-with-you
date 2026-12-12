@@ -1,0 +1,12 @@
+node_modules/
+dist/
+release/
+output/
+.DS_Store
+.env*
+*.log
+*.db*
+*.sqlite*
+*.bin
+*.wav
+*.gguf

@@ -1,0 +1,17 @@
+[
+  {"ms":0, "app":"游戏", "summary":"匹配中", "expect":"SILENCE"},
+  {"ms":2000, "summary":"正常补兵", "expect":"SILENCE"},
+  {"ms":62000, "summary":"正常补兵", "expect":"SILENCE"},
+  {"ms":70000, "summary":"正在激烈交战", "event":"正面交锋", "focused":true, "expect":"SILENCE"},
+  {"ms":77000, "summary":"交战结束", "event":"赢下团战", "expect":"COMMENT"},
+  {"ms":80000, "summary":"交战结束", "event":"赢下团战！", "expect":"SILENCE"},
+  {"ms":89000, "summary":"战况缓和", "event":"取得优势", "expect":"SILENCE"},
+  {"ms":96000, "text":"我喜欢玩辅助。", "expect":"RESPOND"},
+  {"ms":200000, "summary":"战况缓和", "event":"赢下团战！", "expect":"SILENCE"},
+  {"ms":210000, "summary":"疑似结算界面", "event":"比赛结束", "confidence":0.4, "expect":"SILENCE"},
+  {"ms":225000, "summary":"结算界面", "event":"取得胜利", "expect":"COMMENT"},
+  {"ms":280000, "app":"编辑器", "summary":"浏览代码", "expect":"SILENCE"},
+  {"ms":290000, "text":"还记得我喜欢玩什么吗？", "expect":"RESPOND"},
+  {"ms":1200000, "summary":"继续浏览代码", "expect":"SILENCE"},
+  {"ms":1205000, "summary":"测试结果", "event":"测试全部通过", "expect":"COMMENT"}
+]
