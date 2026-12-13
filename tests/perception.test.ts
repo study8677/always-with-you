@@ -280,3 +280,48 @@ test('low confidence image hypotheses are withheld from the conversation', () =>
   assert.doesNotMatch(messages.at(-1)!.content, /胜利/)
   assert.match(messages.at(-1)!.content, /没看清/)
 })
+
+test('pin at turn end keeps the original frame even after the screen changes during ASR', async (t) => {
+  let page = 'first'
+  const seen: string[] = []
+  const vision = new Perception(
+    cfg,
+    () => {},
+    async () => {
+      const local = page
+      return { pixels: Uint8Array.of(250, 250, 250, 255), jpg: () => local }
+    },
+    { ...cfg, baseUrl: 'https://vision.invalid/v1', apiKey: 'vision-only' },
+  )
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    assert.equal(url, 'https://vision.invalid/v1/chat/completions')
+    assert.equal((init.headers as Record<string, string>).Authorization, 'Bearer vision-only')
+    seen.push(JSON.parse(String(init.body)).messages[1].content[0].image_url.url)
+    return Response.json({ choices: [{ message: { content: JSON.stringify(scene) } }] })
+  })
+  vision.pin('a')
+  page = 'next'
+  assert.deepEqual(seen, [])
+  await vision.observe('a', signal, true)
+  assert.deepEqual(seen, ['first'])
+  vision.drop()
+})
+test('discarded frames cannot cross a source switch or trigger extra requests on idle', async (t) => {
+  const seen: string[] = []
+  const vision = new Perception(
+    cfg,
+    () => {},
+    async (id) => ({ pixels: Uint8Array.of(1, 1, 1, 255), jpg: () => id }),
+  )
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    seen.push(JSON.parse(String(init.body)).messages[1].content[0].image_url.url)
+    return Response.json({ choices: [{ message: { content: JSON.stringify(scene) } }] })
+  })
+  vision.pin('private')
+  vision.drop()
+  vision.pin('old')
+  await vision.observe('new', signal, true)
+  vision.drop()
+  assert.deepEqual(seen, ['new'])
+  assert.equal(await vision.stillCurrent('old', signal), false)
+})

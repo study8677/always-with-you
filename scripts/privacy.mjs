@@ -58,6 +58,12 @@ try {
       return stream
     }
   })
+  await w.evaluate(() =>
+    window.awy.action({
+      type: 'settings',
+      patch: { apiKey: 'test-fixture', baseUrl: 'http://127.0.0.1:1/v1' },
+    }),
+  )
   await click('关闭朗读')
   await click('共享画面')
   await w.getByText('仅供测试的屏幕').click()

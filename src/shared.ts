@@ -4,6 +4,7 @@ export interface Source {
   thumbnail?: string
 }
 export interface ModelConfig {
+  provider?: 'api' | 'codex'
   baseUrl: string
   apiKey: string
   visionModel: string
@@ -11,7 +12,7 @@ export interface ModelConfig {
   sampleSeconds: number
 }
 export interface Metric {
-  kind: 'vision' | 'chat' | 'asr'
+  kind: 'vision' | 'chat' | 'asr' | 'tts' | 'realtime'
   model: string
   ms: number
   ok: boolean
@@ -56,6 +57,8 @@ export interface Snapshot {
   scene?: Scene
   lines: Line[]
   startedAt?: number
+  frequencyOverride?: Prefs['frequency']
+  quietUntil?: number
 }
 export interface Memory {
   id: string
@@ -63,7 +66,21 @@ export interface Memory {
   at: number
   kind: string
 }
+export const services = ['vision', 'asr', 'tts', 'realtime'] as const
+export type Service = (typeof services)[number]
+export type ServiceKeys = Partial<Record<Service, string>>
+export type Routes = Partial<Record<Service, { baseUrl: string; apiKey?: string }>>
 export interface Settings extends Prefs, ModelConfig {
+  routes: Routes
+  voiceMode: 'file' | 'stream' | 'native'
+  ttsMode: 'system' | 'api'
+  ttsModel: string
+  ttsVoice: string
+  ttsSpeed: number
+  realtimeModel: string
+  realtimeVoice: string
+  streamModel: string
+  provider: 'api' | 'codex'
   voice: string
   cloudAsr: boolean
   asrModel: string
@@ -71,6 +88,15 @@ export interface Settings extends Prefs, ModelConfig {
   sound: boolean
 }
 export const defaults: Settings = {
+  routes: {},
+  voiceMode: 'file',
+  ttsMode: 'system',
+  ttsModel: 'gpt-4o-mini-tts',
+  ttsVoice: 'coral',
+  ttsSpeed: 1,
+  realtimeModel: 'gpt-realtime-2.1-mini',
+  realtimeVoice: 'marin',
+  streamModel: 'gpt-live-transcribe',
   name: '阿雾',
   style: '温柔放松，偶尔开个小玩笑',
   frequency: 'balanced',
@@ -78,18 +104,24 @@ export const defaults: Settings = {
   voice: '',
   mic: true,
   sound: true,
-  baseUrl: 'http://127.0.0.1:11434/v1',
+  provider: 'api',
+  baseUrl: 'https://api.openai.com/v1',
   apiKey: '',
-  visionModel: 'qwen3-vl:2b',
-  chatModel: 'qwen2.5:1.5b',
+  visionModel: 'gpt-5.4-mini',
+  chatModel: 'gpt-5.4-mini',
   sampleSeconds: 2,
-  cloudAsr: false,
-  asrModel: 'whisper-1',
+  cloudAsr: true,
+  asrModel: 'gpt-transcribe',
 }
 export interface View {
   session: Snapshot
   settings: Settings
   hasKey: boolean
+  routeKeys: Service[]
+  transcribing: boolean
+  partial: string
+  keySaved: boolean
+  codexFound: boolean
   localVoice: boolean
   source?: Source
   metrics: Metric[]
@@ -101,6 +133,7 @@ export type Push =
   | { kind: 'error'; text: string }
   | { kind: 'say'; text: string; seq: number }
   | { kind: 'stop' }
+  | { kind: 'pcm'; seq: number; chunk: Uint8Array; done: boolean }
 export type Action =
   | {
       type:
@@ -114,13 +147,18 @@ export type Action =
         | 'refresh'
         | 'micFailed'
         | 'privacy'
+        | 'restoreFrequency'
+        | 'quiet'
     }
   | { type: 'submit' | 'forget'; text: string }
   | { type: 'playing'; active: boolean; seq: number }
   | { type: 'panel'; active: boolean }
+  | { type: 'samples'; bytes: Uint8Array }
   | { type: 'wav'; wav: Uint8Array }
   | { type: 'source'; id?: string }
-  | { type: 'settings'; patch: Partial<Settings> }
+  | { type: 'probe'; voice?: boolean; patch: Partial<Settings> }
+  | { type: 'cancelProbe' }
+  | { type: 'settings'; patch: Partial<Settings>; saveKey?: boolean }
 export interface Bridge {
   platform: string
   action: (command: Action) => Promise<void>

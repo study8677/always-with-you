@@ -12,6 +12,7 @@ const nickname =
   /^(?:以后|平时)?(?:叫我|你可以叫我|你就叫我|你叫我|喊我|我叫(?!你)|我的名字是)([\p{L}\p{N}·_-]{1,18})$/u
 const asksName =
   /^(?:你|你还|还)?(?:记得|知道)?(?:我叫什么(?:名字)?|我的名字是什么|你(?:该|应该)?怎么叫我|(?:上次)?我让你怎么叫我|你叫我什么)(?:来着|吗|呀|啊|呢)?$/
+const request = /^(请|麻烦你)?(帮我|给我|替我)?(记住|记下|记一下)(了|来)?[,:，：\s]*/
 
 // A deliberately narrow, user-speech-only allowlist. Never persist window titles,
 // model output, raw transcripts or inferred "facts" from screenshots.
@@ -31,7 +32,6 @@ function extract(raw: string) {
   )
     return
 
-  const request = /^(请|麻烦你)?(帮我|给我|替我)?(记住|记下|记一下)(了|来)?[,:，：\s]*/
   const explicit = request.test(value)
   const text = value.replace(request, '').trim()
   const key = compact(text)
@@ -74,20 +74,66 @@ export class MemoryStore {
     `)
   }
 
-  remember(raw: string, at: number) {
+  private atomic<T>(change: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const result = change()
+      this.db.exec('COMMIT')
+      return result
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  remember(raw: string, at: number, onSaved?: (undo: () => boolean) => void) {
     const entry = extract(raw)
     if (!entry) return false
-    this.db
-      .prepare(
-        `
-      INSERT INTO memories (fingerprint, text, kind, at) VALUES (?, ?, ?, ?)
-      ON CONFLICT(fingerprint) DO UPDATE SET text=excluded.text, kind=excluded.kind, at=excluded.at
-    `,
+    const { previous, saved, pruned } = this.atomic(() => {
+      const previous = this.db.prepare('SELECT * FROM memories WHERE fingerprint=?').get(entry.key)
+      const saved = this.db
+        .prepare(
+          `
+        INSERT INTO memories (fingerprint, text, kind, at) VALUES (?, ?, ?, ?)
+        ON CONFLICT(fingerprint) DO UPDATE SET text=excluded.text, kind=excluded.kind, at=excluded.at
+        RETURNING id
+      `,
+        )
+        .get(entry.key, entry.text, entry.kind, at)!
+      const pruned = this.db
+        .prepare(
+          `
+        DELETE FROM memories WHERE id IN (SELECT id FROM memories ORDER BY at DESC,id DESC LIMIT -1 OFFSET 250)
+        RETURNING *
+      `,
+        )
+        .get()
+      return { previous, saved, pruned }
+    })
+    if (pruned?.id === saved.id) return false
+    // In-memory receipt for this exact write. A replacement or duplicate restores
+    // its old value and timestamp. Never delete whichever row happens to be newest.
+    if (request.test(raw.trim()))
+      onSaved?.(() =>
+        this.atomic(() => {
+          const guard = [saved.id, entry.key, entry.text, at]
+          const result = previous
+            ? this.db
+                .prepare(
+                  'UPDATE memories SET text=?, kind=?, at=? WHERE id=? AND fingerprint=? AND text=? AND at=?',
+                )
+                .run(previous.text, previous.kind, previous.at, ...guard)
+            : this.db
+                .prepare('DELETE FROM memories WHERE id=? AND fingerprint=? AND text=? AND at=?')
+                .run(...guard)
+          if (!result.changes) return false
+          if (pruned)
+            this.db
+              .prepare('INSERT INTO memories (id, fingerprint, text, kind, at) VALUES (?, ?, ?, ?, ?)')
+              .run(pruned.id, pruned.fingerprint, pruned.text, pruned.kind, pruned.at)
+          return true
+        }),
       )
-      .run(entry.key, entry.text, entry.kind, at)
-    this.db.exec(
-      'DELETE FROM memories WHERE id IN (SELECT id FROM memories ORDER BY at DESC,id DESC LIMIT -1 OFFSET 250)',
-    )
     return true
   }
 

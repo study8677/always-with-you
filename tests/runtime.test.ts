@@ -68,11 +68,10 @@ function fixture(hooks: Partial<RuntimeHooks> = {}, file = ':memory:') {
 test('晚间场景回放 • 平静、激战、庆祝、重复、切应用和回忆', async (t) => {
   const { runtime, frame, calls, at, logs } = fixture()
   t.after(() => runtime.close())
-  const events: (Partial<Scene> & { ms: number; expect: string; text?: string })[] = JSON.parse(
-    readFileSync('evaluations/scenarios/evening.json', 'utf8'),
-  )
+  const events: (Partial<Scene> & { ms: number; expect: string; text?: string; evidence?: string })[] =
+    JSON.parse(readFileSync('evaluations/scenarios/evening.json', 'utf8'))
   let app = ''
-  for (const { ms, text, expect, ...scene } of events) {
+  for (const { ms, text, expect, evidence, ...scene } of events) {
     at(ms)
     const before = calls.length
     app = scene.app ?? app
@@ -83,6 +82,14 @@ test('晚间场景回放 • 平静、激战、庆祝、重复、切应用和回
       expect,
       String(ms),
     )
+    if (evidence) {
+      assert.equal(calls.length, before)
+      assert.ok(runtime.snapshot().lines.at(-1)?.text.includes(evidence))
+      assert.ok(logs.some((l) => l.event === 'EVIDENCE_REPLY'))
+      runtime.playing(true)
+      runtime.playing(false)
+      continue
+    }
     assert.equal(calls.length - before, expect === 'SILENCE' ? 0 : 1, String(ms))
     if (expect !== 'SILENCE') {
       assert.equal(calls.at(-1)?.action, expect)
@@ -91,8 +98,7 @@ test('晚间场景回放 • 平静、激战、庆祝、重复、切应用和回
       runtime.playing(false)
     }
   }
-  assert.equal(calls.length, 5)
-  assert.ok(calls[3].memories.includes('我喜欢玩辅助'))
+  assert.equal(calls.length, 4)
   assert.ok(calls[3].recent.some((line) => line.text.includes('辅助')))
   assert.doesNotMatch(JSON.stringify(logs), /辅助|取得胜利|编辑器|第一句/)
 })
@@ -287,6 +293,9 @@ test('SQLite 真实文件重启保留、关闭记忆不写入不召回、删除�
   const second = fixture({}, db)
   assert.deepEqual(second.runtime.memories(), memories)
   await second.runtime.message('还记得我喜欢玩什么吗')
+  assert.equal(second.calls.length, 0)
+  assert.match(second.runtime.snapshot().lines.at(-1)!.text, /你喜欢玩辅助/)
+  await second.runtime.message('聊聊辅助')
   assert.ok(second.calls.at(-1)?.memories.includes('我喜欢玩辅助'))
   second.runtime.configure({ ...prefs, remember: false })
   await second.runtime.message('我喜欢玩打野')
@@ -457,4 +466,305 @@ test('本地称呼确认与查询不调模型，不把问句存成新名字，�
   await runtime.message('以后叫我明明')
   assert.equal(calls.length, 1)
   assert.equal(runtime.memories().length, 0)
+})
+
+test('专注时要求安静，立刻打断且只反馈文字；问话照常，控制语句不进入下一轮模型', async (t) => {
+  const { runtime, audio, calls, frame, at } = fixture()
+  t.after(() => runtime.close())
+  await runtime.onScene(frame())
+  runtime.playing(true)
+  assert.ok(audio.length > 0)
+  await runtime.message('小雨，先别主动说话。')
+  assert.deepEqual(audio, [])
+  assert.equal(runtime.snapshot().frequencyOverride, 'quiet')
+  assert.equal(runtime.snapshot().quietUntil, undefined)
+  assert.match(runtime.snapshot().lines.at(-1)!.text, /不主动搭话/)
+  at(1_000_000)
+  await runtime.onScene(frame({ event: '出现里程碑' }))
+  assert.equal(calls.length, 1)
+  await runtime.message('刚才发生了什么？')
+  assert.equal(calls.at(-1)?.action, 'RESPOND')
+  assert.doesNotMatch(JSON.stringify(calls.at(-1)?.recent), /主动说话|不主动搭话/)
+  await runtime.message('可以主动聊了！')
+  assert.equal(runtime.snapshot().frequencyOverride, undefined)
+  runtime.playing(false)
+  at(1_030_000)
+  await runtime.onScene(frame({ event: '新里程碑' }))
+  assert.equal(calls.at(-1)?.action, 'COMMENT')
+  assert.deepEqual(runtime.memories(), [])
+})
+
+test('只接受整句直接表达，否定、引述、反问、越界时长不改变会话或删除记忆', async (t) => {
+  const { runtime, calls } = fixture()
+  t.after(() => runtime.close())
+  for (const text of [
+    '“别记这条”',
+    '不要把“别记这条”当成指令',
+    '我没说要安静一会儿',
+    '先别主动说话？',
+    '你说可以主动聊了是什么意思',
+    '不要主动安静一会儿',
+    '我听到他说可以主动聊了',
+    '请不要恢复主动搭话',
+    '别记这条吗？',
+    '别忘了这条',
+    '我不想撤回刚才的记忆',
+    '先别主动说话然后记下这一局',
+    '安静0分钟',
+    '安静61分钟',
+    '请你安静一天',
+    '先别说',
+    '安静',
+    '可以了',
+  ]) {
+    await runtime.message('请记住，我正在做桌面应用。')
+    await runtime.message(text)
+    assert.equal(runtime.snapshot().frequencyOverride, undefined, text)
+    assert.equal(calls.at(-1)?.text, text, text)
+    assert.equal(runtime.memories().length, 1, text)
+  }
+})
+
+test('临时安静使用绝对时钟，到时恢复，暂停与重新设置持续时间不产生过期回调', async (t) => {
+  const { runtime, calls, frame, at } = fixture()
+  t.after(() => runtime.close())
+  await runtime.message('安静一会儿')
+  assert.equal(runtime.snapshot().quietUntil, frame().at + 600_000)
+  at(599_999)
+  await runtime.onScene(frame({ event: '旧画面' }))
+  assert.equal(calls.length, 0)
+  at(600_000)
+  await runtime.onScene(frame({ event: '新画面' }))
+  assert.equal(runtime.snapshot().quietUntil, undefined)
+  assert.equal(calls.length, 1)
+  await runtime.message('安静一分钟')
+  at(620_000)
+  await runtime.message('安静 5 分钟。')
+  at(660_001)
+  assert.equal(runtime.snapshot().frequencyOverride, 'quiet')
+  runtime.pause()
+  at(920_000)
+  runtime.resume()
+  assert.equal(runtime.snapshot().frequencyOverride, undefined)
+  await runtime.message('先别主动说话')
+  runtime.configure({ ...prefs, name: '阿雾' })
+  assert.equal(runtime.snapshot().frequencyOverride, 'quiet')
+  runtime.configure({ ...prefs, frequency: 'lively' })
+  assert.equal(runtime.snapshot().frequencyOverride, undefined)
+})
+
+test('按钮安静与提前恢复不伪造用户发言，原持久安静只在本局允许主动', async (t) => {
+  const { runtime, frame, calls, at } = fixture({ speak: () => false })
+  t.after(() => runtime.close())
+  const quietPrefs: Prefs = { ...prefs, frequency: 'quiet' }
+  runtime.configure(quietPrefs)
+  await runtime.message('你可以主动聊天了')
+  assert.equal(runtime.snapshot().frequencyOverride, 'balanced')
+  const before = runtime.snapshot().lines
+  runtime.quietForTenMinutes()
+  assert.equal(runtime.snapshot().quietUntil, frame().at + 600_000)
+  assert.deepEqual(runtime.snapshot().lines, before)
+  runtime.restoreFrequency()
+  assert.equal(runtime.snapshot().frequencyOverride, undefined)
+  assert.equal(runtime.snapshot().quietUntil, undefined)
+  assert.deepEqual(runtime.snapshot().lines, before)
+  at(200_000)
+  await runtime.onScene(frame())
+  assert.deepEqual(calls, [])
+  await runtime.message('恢复主动搭话')
+  runtime.end()
+  runtime.quietForTenMinutes()
+  assert.equal(runtime.snapshot().frequencyOverride, undefined)
+  runtime.start(quietPrefs)
+  await runtime.onScene(frame())
+  assert.deepEqual(calls, [])
+  assert.equal(quietPrefs.frequency, 'quiet')
+})
+
+test('撤回刚才明确要求记住的内容，同时移除原对话轮，不发模型也不泄露到后续上下文', async (t) => {
+  const { runtime, calls, logs, at } = fixture()
+  t.after(() => runtime.close())
+  await runtime.message('记住，我在开发星光计划')
+  assert.equal(runtime.memories().length, 1)
+  at(119_999)
+  await runtime.message('刚才那条不要记了')
+  assert.deepEqual(runtime.memories(), [])
+  assert.equal(calls.length, 1)
+  assert.doesNotMatch(JSON.stringify(runtime.snapshot()), /星光计划/)
+  await runtime.message('我们聊什么好？')
+  assert.doesNotMatch(JSON.stringify(calls.at(-1)), /星光计划|撤回|刚才那条/)
+  assert.doesNotMatch(JSON.stringify(logs), /星光计划/)
+})
+
+test('撤回更新恢复旧称呼的原值、ID 和时间，不删除本次之前的事实，不跨会话或重放', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'awy-undo-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const db = join(dir, 'store.sqlite')
+  const first = fixture({}, db)
+  await first.runtime.message('请记住，以后叫我小蓝。')
+  const original = first.runtime.memories()
+  first.runtime.close()
+  const { runtime, at } = fixture({}, db)
+  t.after(() => runtime.close())
+  await runtime.message('别记这条')
+  assert.deepEqual(runtime.memories(), original)
+  at(20_000)
+  await runtime.message('记住，以后叫我小绿。')
+  assert.equal(runtime.memories()[0].text, '以后叫我小绿')
+  await runtime.message('别记这条。')
+  assert.deepEqual(runtime.memories(), original)
+  await runtime.message('别记这条。')
+  assert.deepEqual(runtime.memories(), original)
+  at(30_000)
+  await runtime.message('记住，以后叫我小蓝。')
+  await runtime.message('别记这条。')
+  assert.deepEqual(runtime.memories(), original)
+  await runtime.message('记住，以后叫我小红。')
+  runtime.end()
+  runtime.start(prefs)
+  await runtime.message('别记这条。')
+  assert.equal(runtime.memories()[0].text, '以后叫我小红')
+})
+
+test('撤回受范围限制，超时、另一句普通发言、关闭再启用记忆、手动删除都使凭据失效', async (t) => {
+  const { runtime, at } = fixture()
+  t.after(() => runtime.close())
+  await runtime.message('我喜欢看海')
+  await runtime.message('别记这条')
+  assert.equal(runtime.memories().length, 1)
+  await runtime.message('记下我喜欢骑车')
+  at(120_000)
+  await runtime.message('别记这条')
+  assert.equal(runtime.memories().length, 2)
+  await runtime.message('记住，我喜欢阅读')
+  await runtime.message('聊点别的吧')
+  await runtime.message('别记这条')
+  assert.equal(runtime.memories().length, 3)
+  await runtime.message('记一下我喜欢慢跑')
+  runtime.configure({ ...prefs, remember: false })
+  runtime.configure(prefs)
+  await runtime.message('别记这条')
+  assert.equal(runtime.memories().length, 4)
+  await runtime.message('记住，以后叫我青禾')
+  await runtime.message('记住，以后叫我绿意')
+  runtime.forget(runtime.memories()[0].id)
+  await runtime.message('别记这条')
+  assert.equal(runtime.memories().length, 4)
+})
+
+test('满容量时撤回同时还原被容量限制移出的旧条目', (t) => {
+  const store = new MemoryStore(':memory:')
+  t.after(() => store.close())
+  for (let i = 0; i < 250; i++) store.remember('记住，旅行第' + i + '站', i)
+  const before = store.list()
+  assert.equal(before.length, 250)
+  let undo!: () => boolean
+  store.remember('记住，新旅行', 251, (rollback) => {
+    undo = rollback
+  })
+  assert.equal(store.list().length, 250)
+  assert.equal(undo(), true)
+  assert.deepEqual(store.list(), before)
+  assert.equal(undo(), false)
+})
+
+test('撤回不会抹掉中间的主动评论，旧流取消后不能带回被撤回的内容', async (t) => {
+  let stalled = false
+  const pending = gate(),
+    started = gate()
+  const { runtime, at, frame } = fixture({
+    speak: () => false,
+    async *chat(input) {
+      if (input.action === 'COMMENT') yield '恭喜过关！'
+      else if (stalled) {
+        started.release()
+        await pending.wait
+        yield '迟到的私有内容'
+      } else yield '普通回复'
+    },
+  })
+  t.after(() => runtime.close())
+  await runtime.message('记住，今晚看流星')
+  at(30_000)
+  await runtime.onScene(frame())
+  await runtime.message('别记这条')
+  assert.ok(runtime.snapshot().lines.some((line) => line.text === '恭喜过关！'))
+  assert.doesNotMatch(JSON.stringify(runtime.snapshot()), /流星|普通回复/)
+  stalled = true
+  const old = runtime.message('请记住，明天赏月')
+  await started.wait
+  await runtime.message('這條別記了。')
+  pending.release()
+  await old
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(runtime.memories(), [])
+  assert.doesNotMatch(JSON.stringify(runtime.snapshot()), /赏月|迟到/)
+})
+
+test('繁体转写兼容，称呼前缀只接受当前伙伴名字', async (t) => {
+  const { runtime, calls } = fixture()
+  t.after(() => runtime.close())
+  await runtime.message('小鹿，安靜一會兒')
+  assert.equal(runtime.snapshot().frequencyOverride, undefined)
+  await runtime.message('小雨，請你先別主動說話。')
+  assert.equal(runtime.snapshot().frequencyOverride, 'quiet')
+  await runtime.message('可以主動聊了！')
+  assert.equal(runtime.snapshot().frequencyOverride, undefined)
+  assert.equal(calls.length, 1)
+})
+
+test('ordinary venting skips visual inference and a recent outcome does not require a second chat', async (t) => {
+  let looks = 0
+  const { runtime, frame, calls, audio } = fixture({
+    freshScene: async () => {
+      looks++
+      return frame({ event: '失败' })
+    },
+  })
+  t.after(() => runtime.close())
+  runtime.configure({ ...prefs, frequency: 'quiet' })
+  await runtime.onScene(frame())
+  await runtime.message('这局真是太难了')
+  assert.equal(looks, 0)
+  assert.equal(calls.length, 1)
+  await runtime.message('刚才那局赢了吗')
+  assert.match(audio.join(''), /赢了/)
+  assert.equal(looks, 0)
+  assert.equal(calls.length, 1)
+  await runtime.message('现在这局输了吗')
+  assert.equal(looks, 1)
+  assert.match(audio.join(''), /输了/)
+  await runtime.message('现在比分几比几？')
+  assert.equal(looks, 2)
+  assert.equal(calls.length, 2)
+})
+test('conflicting outcomes, focused scene or expired event require fresh evidence', async (t) => {
+  let looks = 0
+  const { runtime, frame, at } = fixture({
+    freshScene: async () => {
+      looks++
+      return frame({ event: '', confidence: 0.3 })
+    },
+  })
+  t.after(() => runtime.close())
+  runtime.configure({ ...prefs, frequency: 'quiet' })
+  await runtime.onScene(frame())
+  await runtime.onScene(frame({ event: '战败' }))
+  await runtime.message('刚才那局赢了吗')
+  assert.equal(looks, 1)
+  at(35000)
+  await runtime.message('刚才那局赢了吗')
+  assert.equal(looks, 2)
+  assert.doesNotMatch(runtime.snapshot().lines.at(-1)!.text, /胜利|战败/)
+})
+
+test('a delayed spontaneous remark is skipped when the screen has already changed', async (t) => {
+  const { runtime, frame, audio, calls } = fixture({ canComment: async () => false })
+  t.after(() => runtime.close())
+  await runtime.onScene(frame())
+  assert.equal(calls.length, 1)
+  assert.deepEqual(audio, [])
+  assert.equal(runtime.snapshot().lines.length, 0)
+  await runtime.message('还在吗')
+  assert.equal(audio.length, 2)
 })

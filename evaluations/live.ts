@@ -22,7 +22,7 @@ async function run() {
       baseUrl: 'http://127.0.0.1:11434/v1',
       apiKey: '',
       visionModel: '',
-      chatModel: process.argv[2] || defaults.chatModel,
+      chatModel: process.argv[2] || 'qwen2.5:1.5b',
       sampleSeconds: 2,
     },
     (metric) => {
@@ -94,6 +94,9 @@ async function run() {
     assert.match(current.snapshot().lines.at(-1)?.text ?? '', /小橘/)
     assert.equal(metrics.length, 2)
     await current.message('还记得我喜欢玩什么位置吗？')
+    assert.equal(metrics.length, 2)
+    assert.match(current.snapshot().lines.at(-1)!.text, /你喜欢玩辅助/)
+    await current.message('聊聊辅助这个位置吧')
     assert.equal(metrics.length, 3)
     assert.ok(metrics.every((m) => m.ok))
     console.log('请人工检查是否说对偏好和人称', current.snapshot().lines.at(-1)?.text)

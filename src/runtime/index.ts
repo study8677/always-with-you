@@ -1,10 +1,13 @@
+import { asksResult, needsEyes, instantReply } from '../perception/grounding'
 import type { ChatInput, Line, Prefs, Scene, Snapshot } from '../shared'
 import { MemoryStore } from './memory'
 import { InteractionPolicy, eventTTL } from './policy'
+import { sessionControl, type Control } from './controls'
 
 export interface RuntimeHooks {
   chat(input: ChatInput, signal: AbortSignal): AsyncIterable<string>
-  freshScene(signal: AbortSignal): Promise<Scene | undefined>
+  canComment?(signal: AbortSignal): Promise<boolean>
+  freshScene(signal: AbortSignal, text: string): Promise<Scene | undefined>
   speak(sentence: string): void | boolean
   stopAudio(): void
   changed(snapshot: Snapshot): void
@@ -40,7 +43,10 @@ export class Runtime {
   private turn?: Turn
   private pendingAudio = false
   private acceptingScenesSince = 0
-  private events: { key: string; at: number }[] = []
+  private events: { key: string; at: number; scene: Scene }[] = []
+  private quietTimer?: NodeJS.Timeout
+  private retractable?: { line: Line; reply?: Line; undo: () => boolean }
+  private readonly localLines = new WeakSet<Line>()
 
   constructor(
     dbPath: string,
@@ -51,6 +57,7 @@ export class Runtime {
   }
 
   snapshot(): Snapshot {
+    this.expireQuiet()
     return structuredClone(this.state)
   }
   memories() {
@@ -58,6 +65,28 @@ export class Runtime {
   }
   forget(id: string) {
     this.store.forget(id)
+    this.retractable = undefined
+  }
+
+  private clearFrequency() {
+    clearTimeout(this.quietTimer)
+    delete this.state.frequencyOverride
+    delete this.state.quietUntil
+  }
+  private expireQuiet() {
+    if (this.state.quietUntil !== undefined && this.now() >= this.state.quietUntil) this.clearFrequency()
+  }
+  restoreFrequency() {
+    this.clearFrequency()
+    if (this.prefs?.frequency === 'quiet' && this.turn?.action === 'COMMENT') this.cancel('settings')
+    this.emit()
+  }
+  quietForTenMinutes() {
+    if (this.state.status !== 'running') return
+    if (this.turn || this.pendingAudio) this.cancel('settings')
+    this.controlReply({ kind: 'quiet', minutes: 10 }, undefined)
+    this.log('SESSION_CONTROL', { kind: 'quiet', source: 'ui' })
+    this.emit()
   }
   clearScene(failedFreshRead = false) {
     this.acceptingScenesSince = this.now()
@@ -93,8 +122,13 @@ export class Runtime {
 
   configure(prefs: Prefs) {
     const forget = this.prefs?.remember && !prefs.remember
+    if (forget) this.retractable = undefined
+    if (this.prefs?.frequency !== prefs.frequency) this.clearFrequency()
     this.prefs = { ...prefs }
-    if ((forget && this.turn) || (prefs.frequency === 'quiet' && this.turn?.action === 'COMMENT')) {
+    if (
+      (forget && this.turn) ||
+      ((this.state.frequencyOverride ?? prefs.frequency) === 'quiet' && this.turn?.action === 'COMMENT')
+    ) {
       this.cancel('settings')
     }
     this.emit()
@@ -122,6 +156,8 @@ export class Runtime {
     if (this.state.status === 'idle') return
     this.state.status = 'idle'
     this.cancel('end')
+    this.clearFrequency()
+    this.retractable = undefined
     this.state = idle()
     this.events = []
     this.log('SESSION_ENDED')
@@ -168,6 +204,12 @@ export class Runtime {
     this.emit()
   }
 
+  streaming() {
+    if (!this.turn) return
+    this.pendingAudio = true
+    this.state.thinking = false
+  }
+
   playing(active: boolean) {
     if (this.state.status !== 'running' || !this.pendingAudio) return
     this.state.speaking = this.pendingAudio = active
@@ -189,7 +231,10 @@ export class Runtime {
     this.state.scene = { ...scene }
     if (scene.event && !scene.focused && scene.confidence >= 0.75 && scene.importance >= 0.6) {
       const key = scene.app + ' · ' + scene.event
-      this.events = [...this.events.filter((e) => e.key !== key), { key, at: scene.at }].slice(-4)
+      this.events = [
+        ...this.events.filter((e) => e.key !== key),
+        { key, at: scene.at, scene: { ...scene } },
+      ].slice(-4)
     }
     return true
   }
@@ -224,7 +269,8 @@ export class Runtime {
       this.cancel('stale')
     }
     this.emit()
-    const decision = this.policy.decide(scene, this.prefs.frequency, busy, this.now())
+    const frequency = this.state.frequencyOverride ?? this.prefs.frequency
+    const decision = this.policy.decide(scene, frequency, busy, this.now())
     this.log('INTERACTION_DECIDED', decision)
     if (decision.action === 'COMMENT') await this.generate('COMMENT', '', decision.expiresAt)
   }
@@ -238,8 +284,64 @@ export class Runtime {
     }
     this.cancel('message')
     this.policy.interacted(this.now())
+    const control = sessionControl(text, this.prefs.name)
+    const receipt = this.retractable
+    this.retractable = undefined
+    if (control) {
+      const reply = this.controlReply(control, receipt)
+      // A request for silence deserves immediate, visible feedback without TTS.
+      // Keep local controls out of future model context and memory extraction.
+      const at = this.now()
+      const lines: Line[] = [
+        { role: 'user', text, at },
+        { role: 'assistant', text: reply, at },
+      ]
+      for (const line of lines) {
+        this.localLines.add(line)
+        this.append(line)
+      }
+      this.log('SESSION_CONTROL', { kind: control.kind })
+      if (control.kind !== 'quiet') {
+        this.pendingAudio = true
+        if (this.hooks.speak(reply) === false) this.pendingAudio = false
+      }
+      this.emit()
+      return
+    }
     this.log('INTERACTION_DECIDED', { action: 'RESPOND', reason: 'user' })
     await this.generate('RESPOND', text)
+  }
+
+  private controlReply(control: Control, receipt: Runtime['retractable']) {
+    if (control.kind === 'undo') {
+      if (!receipt) return '刚才没有可以撤回的明确记忆请求。你可以在记忆里查看。'
+      const age = this.now() - receipt.line.at
+      if (age < 0 || age >= 120_000) return '已经过了两分钟，请到记忆里确认要忘掉哪一条。'
+      try {
+        if (receipt.undo()) {
+          this.state.lines = this.state.lines.filter(
+            (line) => line !== receipt.line && line !== receipt.reply,
+          )
+          this.log('MEMORY_RETRACTED')
+          return '刚才那次记录已撤回。'
+        }
+      } catch {
+        this.log('MEMORY_RETRACT_FAILED')
+      }
+      return '没能撤回，请到记忆里确认一下。'
+    }
+    this.clearFrequency()
+    if (control.kind === 'resume') {
+      if (this.prefs.frequency === 'quiet') this.state.frequencyOverride = 'balanced'
+      return '好，有意思的时候我再搭话。'
+    }
+    this.state.frequencyOverride = 'quiet'
+    if (!control.minutes) return '这次陪伴我先不主动搭话，你随时可以问我。'
+    const duration = control.minutes * 60_000
+    this.state.quietUntil = this.now() + duration
+    this.quietTimer = setTimeout(() => this.emit(), duration)
+    this.quietTimer.unref()
+    return `我先安静 ${control.minutes} 分钟，你随时可以问我。`
   }
 
   private append(line: Line) {
@@ -258,13 +360,16 @@ export class Runtime {
     }
     this.turn = turn
     this.state.thinking = true
-    const recent = this.state.lines.slice(-8)
+    const recent = this.state.lines.filter((line) => !this.localLines.has(line)).slice(-8)
     let localReply: string | undefined
     if (text) {
-      this.append({ role: 'user', text, at: started })
+      const line: Line = { role: 'user', text, at: started }
+      this.append(line)
       if (this.prefs.remember) {
         try {
-          const saved = this.store.remember(text, started)
+          const saved = this.store.remember(text, started, (undo) => {
+            this.retractable = { line, undo }
+          })
           if (saved) this.log('MEMORY_SAVED')
           localReply = this.store.nameReply(text, saved)
         } catch {
@@ -315,10 +420,34 @@ export class Runtime {
 
   private async stream(turn: Turn, text: string, recent: Line[], localReply?: string) {
     const { signal } = turn.controller
-    if (turn.action === 'RESPOND' && !localReply) {
+    // A question about the previous moment must not turn into a claim about the current scene.
+    const past = asksResult(text) && /刚才|刚刚|上一局|上局|刚那|那把/.test(text) && !/现在|当前/.test(text)
+    const recentEvents = this.events.filter((e) => this.now() - e.at < eventTTL)
+    let evidence =
+      past &&
+      recentEvents.length === 1 &&
+      !this.state.scene?.focused &&
+      this.state.scene?.app === recentEvents[0]?.scene.app &&
+      (!this.state.scene?.event || this.state.scene.event === recentEvents[0]?.scene.event)
+        ? recentEvents[0].scene
+        : undefined
+    if (
+      evidence &&
+      !instantReply({
+        action: 'RESPOND',
+        text,
+        scene: evidence,
+        recent: [],
+        memories: [],
+        name: '',
+        style: '',
+      })
+    )
+      evidence = undefined
+    if (turn.action === 'RESPOND' && !localReply && !evidence && needsEyes(text)) {
       turn.reading = true
       try {
-        const frame = await this.hooks.freshScene(signal)
+        const frame = await this.hooks.freshScene(signal, text)
         if (this.turn !== turn) return
         if (frame && this.accept(frame)) this.emit()
       } catch {
@@ -329,7 +458,7 @@ export class Runtime {
       }
     }
     const { name, style, remember } = this.prefs
-    const scene = this.currentScene(turn.action)
+    const scene = evidence ?? this.currentScene(turn.action)
     const context = scene ? [scene.app, scene.summary, scene.event].join(' ') : ''
     let memories: string[] = []
     if (remember && !localReply) {
@@ -340,6 +469,16 @@ export class Runtime {
       }
     }
     const input: ChatInput = { action: turn.action, text, name, style, recent, memories, scene }
+    if (!localReply) {
+      const conflicts =
+        past && recentEvents.filter((e) => instantReply({ ...input, scene: e.scene })).length > 1
+      localReply = conflicts ? '你说的是刚结束的那局，还是前一局？' : instantReply(input)
+      if (localReply)
+        this.log('EVIDENCE_REPLY', {
+          turn: turn.id,
+          source: evidence ? 'recent' : scene && asksResult(text) ? 'frame' : 'memory',
+        })
+    }
     this.log(localReply ? 'LOCAL_RECALL' : 'GENERATION_STARTED', {
       turn: turn.id,
       action: turn.action,
@@ -353,6 +492,15 @@ export class Runtime {
       if (turn.action === 'COMMENT' && line && /[。！？!?]$/.test(line.text)) continue
       const sentence = chunk.trim()
       if (!sentence) continue
+      if (!line && turn.action === 'COMMENT' && this.hooks.canComment) {
+        const current = await this.hooks.canComment(signal)
+        if (this.turn !== turn) return
+        if (!current) {
+          this.cancel('changed-before-play')
+          this.emit()
+          return
+        }
+      }
       const now = this.now()
       if (
         turn.expiresAt &&
@@ -364,6 +512,7 @@ export class Runtime {
       }
       if (!line) {
         line = { role: 'assistant', text: '', at: now }
+        if (turn.action === 'RESPOND' && this.retractable) this.retractable.reply = line
         this.append(line)
         this.state.thinking = false
         turn.emitted = true

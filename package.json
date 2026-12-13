@@ -4,7 +4,7 @@
   "description": "Always With You · 常驻式桌面 AI 伙伴",
   "author": "AWY",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.3.0",
   "main": "dist/main.js",
   "engines": {
     "node": ">=22.16.0"
@@ -14,6 +14,10 @@
     "build": "node scripts/build.mjs",
     "check": "tsc --noEmit",
     "test": "tsx --test tests/*.test.ts",
+    "test:live": "npm run build && node scripts/live-smoke.mjs 20",
+    "test:api": "npm run build && node scripts/api-smoke.mjs",
+    "test:codex": "npm run build && node scripts/companion-smoke.mjs --strict --codex",
+    "test:dynamic": "npm run build && node scripts/dynamic-smoke.mjs",
     "test:privacy": "npm run build && node scripts/privacy.mjs",
     "test:desktop": "npm run build && node scripts/desktop.mjs",
     "package": "npm run build && electron-builder --dir --publish never && node scripts/sign-local.mjs",
@@ -45,6 +49,7 @@
     "@types/node": "^22.20.8",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
+    "@types/ws": "^8.18.2",
     "electron": "^45.7.0",
     "electron-builder": "^26.18.0",
     "esbuild": "^0.28.2",
@@ -54,6 +59,7 @@
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "tsx": "^4.23.15",
-    "typescript": "5.9"
+    "typescript": "5.9",
+    "ws": "^8.23.2"
   }
 }

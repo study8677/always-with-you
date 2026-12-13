@@ -102,21 +102,34 @@ async function remote(wav: Uint8Array, options: TranscribeOptions, signal: Abort
   ) {
     throw new Error('请使用 HTTPS 或本机语音服务地址。')
   }
-  base.pathname = base.pathname.replace(/\/+$/, '') + '/audio/transcriptions'
+  const apiKey = options.apiKey?.trim()
+  if (!localHost && !apiKey) throw new Error('请先填写语音识别服务的 API 密钥。')
+  base.pathname = (base.pathname.replace(/\/+$/, '') || '/v1') + '/audio/transcriptions'
+  const model = options.model?.trim() || 'gpt-transcribe'
   const body = new FormData()
   body.append('file', new Blob([new Uint8Array(wav)], { type: 'audio/wav' }), 'speech.wav')
-  if (options.model && options.model !== 'gpt-transcribe') body.append('language', 'zh')
-  body.append('model', options.model || 'gpt-transcribe')
+  body.append('model', model)
+  // The current OpenAI model accepts an array. Legacy compatible services
+  // typically use the singular field. OpenAI rejects sending both together.
+  body.append(model === 'gpt-transcribe' ? 'languages[]' : 'language', 'zh')
   const response = await fetch(base, {
     method: 'POST',
     signal,
     redirect: 'error',
     body,
-    headers: options.apiKey ? { Authorization: `Bearer ${options.apiKey}` } : {},
+    headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
   })
-  if (!response.ok) throw new Error(`语音识别服务返回 ${response.status}，请检查服务地址、模型与密钥。`)
-  const json = (await response.json()) as { text?: string }
-  if (typeof json.text !== 'string') throw new Error('语音识别服务未返回有效文字。')
+  if (!response.ok) {
+    await response.body?.cancel()
+    throw new Error(`语音识别服务返回 ${response.status}，请检查服务地址、模型与密钥。`)
+  }
+  // JSON parser errors can contain excerpts of the response. Do not forward
+  // those, or a credential echoed by a proxy, to the UI or conversation.
+  const json = (await response.json().catch(() => null)) as { text?: unknown } | null
+  signal.throwIfAborted()
+  if (typeof json?.text !== 'string' || (apiKey && json.text.includes(apiKey))) {
+    throw new Error('语音识别服务未返回有效文字。')
+  }
   return json.text
 }
 

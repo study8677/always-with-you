@@ -39,16 +39,38 @@ export function encodeWav(frames: Float32Array[]): Uint8Array {
 
 export type SpeechEvents = {
   onStart: () => void
+  onFrame?: (data: Float32Array) => void
   onEnd: (wav: Uint8Array) => void
   onLevel?: (level: number) => void
 }
 
-/** A lightweight energy gate. Input frames are owned by the detector. */
+// For a single sinusoid, x[n-d] + x[n+d] is proportional to x[n].
+// Fit that coefficient at two lags to avoid locking onto any one frequency.
+// A low residual at both lags is a poor reason to interrupt a conversation.
+function isTone(frame: Float32Array) {
+  for (const lag of [7, 17]) {
+    let power = 0,
+      cross = 0,
+      sidePower = 0
+    for (let i = lag; i < frame.length - lag; i++) {
+      const sample = frame[i]
+      const sides = frame[i - lag] + frame[i + lag]
+      power += sample * sample
+      cross += sample * sides
+      sidePower += sides * sides
+    }
+    if (power && sidePower - (cross * cross) / power > 0.01 * power) return false
+  }
+  return true
+}
+
+/** Input frames are owned by the detector. */
 export class SpeechGate {
   private frames: Float32Array[] = []
   private state: 'idle' | 'recording' | 'awaiting-pause' = 'idle'
   private floor = 0.003
   private consecutive = 0
+  private onsetPeak = 0
   private ticks = 0
   private readonly events: SpeechEvents
 
@@ -68,13 +90,30 @@ export class SpeechGate {
       if (rms < threshold) {
         this.consecutive = 0
         this.floor = Math.min(0.025, 0.96 * this.floor + 0.04 * rms)
-      } else if (++this.consecutive >= 3) {
+        return
+      }
+      let correlation = 0
+      for (let i = 1; i < frame.length; i++) correlation += frame[i] * frame[i - 1]
+      // Uncorrelated bursts and rapidly decaying impacts can exceed the
+      // volume threshold. Only screen the onset, never clip a quiet syllable.
+      if (
+        Math.abs(correlation) < 0.22 * energy ||
+        isTone(frame) ||
+        (this.consecutive && rms < 0.5 * this.onsetPeak)
+      ) {
+        this.consecutive = 0
+        return
+      }
+      this.onsetPeak = this.consecutive ? Math.max(rms, this.onsetPeak) : rms
+      if (++this.consecutive >= 3) {
         this.state = 'recording'
         this.consecutive = 0
         this.events.onStart()
+        if (this.events.onFrame) for (const f of this.frames) this.events.onFrame(f)
       }
       return
     }
+    if (this.state === 'recording') this.events.onFrame?.(frame)
     // Release at a lower threshold to preserve quiet syllables.
     this.consecutive = rms < threshold * 0.65 ? this.consecutive + 1 : 0
     const paused = this.consecutive >= pauseFrames
@@ -95,4 +134,17 @@ export class SpeechGate {
       this.events.onEnd(clip)
     }
   }
+}
+
+// 20 ms at 16 kHz -> 20 ms signed little-endian 24 kHz PCM.
+export function realtimePcm(frame: Float32Array) {
+  const bytes = new Uint8Array(frame.length * 3)
+  const out = new DataView(bytes.buffer)
+  for (let i = 0; i < bytes.length / 2; i++) {
+    const x = (i * 2) / 3,
+      j = Math.floor(x)
+    const s = frame[j] + (x - j) * ((frame[j + 1] ?? frame[j]) - frame[j])
+    out.setInt16(2 * i, Math.max(-32768, Math.min(32767, Math.round(s * 32768))), true)
+  }
+  return bytes
 }

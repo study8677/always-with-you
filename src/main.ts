@@ -10,6 +10,11 @@ import {
   type Source,
   type View,
 } from './shared'
+import { findCodex } from './perception/codex'
+import { serialize, unlock } from './credentials'
+import { LiveVoice, synthesize } from './voice/live'
+import { destination, mask } from './settings'
+import { services, type ChatInput } from './shared'
 import { updateSettings } from './settings'
 import { Runtime } from './runtime'
 import { Perception, listSources } from './perception'
@@ -39,6 +44,7 @@ function protectPanel(active: boolean) {
     if (shielding()) {
       stopSampling()
       requested?.abort()
+      provider.drop()
     }
   } else {
     // Allow the compositor to discard the previous modal before capturing.
@@ -49,7 +55,85 @@ function protectPanel(active: boolean) {
     }, 350)
   }
 }
-let checking = 0
+let encryptedKey = ''
+let partial = ''
+let live: LiveVoice | undefined
+let responding: LiveVoice | undefined
+let alreadySpoken = false
+let speechQueue = Promise.resolve()
+let speechCtl = new AbortController()
+function models() {
+  return new Perception(config, record, undefined, { ...config, ...destination(config, 'vision') })
+}
+function stopAudio() {
+  audioSeq++
+  speechCtl.abort()
+  speechCtl = new AbortController()
+  speechQueue = Promise.resolve()
+  alreadySpoken = false
+  push({ kind: 'stop' })
+}
+function speak(text: string) {
+  if (!config.sound) return false
+  if (alreadySpoken) return true
+  const seq = ++audioSeq
+  if (config.provider === 'codex' || config.ttsMode === 'system') {
+    push({ kind: 'say', text, seq })
+    return true
+  }
+  const { signal } = speechCtl
+  speechQueue = speechQueue.then(async () => {
+    if (signal.aborted) return
+    const start = Date.now()
+    let ok = false
+    try {
+      await synthesize(config, text, signal, (chunk) => {
+        if (!signal.aborted) push({ kind: 'pcm', seq, chunk, done: false })
+      })
+      ok = true
+    } catch {
+      if (!signal.aborted) notify('朗读失败，请检查声音和服务配置。')
+    } finally {
+      if (!signal.aborted && seq === audioSeq) push({ kind: 'pcm', seq, chunk: new Uint8Array(), done: true })
+      record({ kind: 'tts', model: config.ttsModel, ok, ms: Date.now() - start })
+    }
+  })
+  return true
+}
+async function* converse(input: ChatInput, signal: AbortSignal) {
+  const turn = input.action === 'RESPOND' ? responding : undefined
+  if (!turn) {
+    yield* provider.chat(input, signal)
+    return
+  }
+  const seq = ++audioSeq
+  const start = Date.now()
+  let ok = false
+  try {
+    const reply = await turn.respond(input, signal, (chunk) => {
+      if (signal.aborted || seq !== audioSeq || !config.sound) return
+      runtime.streaming()
+      push({ kind: 'pcm', seq, chunk, done: false })
+    })
+    signal.throwIfAborted()
+    ok = true
+    alreadySpoken = true
+    yield reply
+  } finally {
+    alreadySpoken = false
+    if (!signal.aborted && seq === audioSeq) {
+      if (ok) push({ kind: 'pcm', seq, chunk: new Uint8Array(), done: true })
+      else {
+        stopAudio()
+        runtime.playing(false)
+      }
+    }
+    record({ kind: 'realtime', ms: Date.now() - start, ok, model: config.realtimeModel })
+  }
+}
+let saving = false
+let probe: AbortController | undefined
+const codexFound = !!findCodex()
 let background: AbortController | undefined
 let nextFrame: NodeJS.Timeout | undefined
 let asr: AbortController | undefined
@@ -89,8 +173,13 @@ function sync() {
   const session = runtime.snapshot()
   const data: View = {
     session,
-    settings: { ...config, apiKey: '' },
+    settings: mask(config),
+    transcribing: !!asr,
+    partial,
+    routeKeys: services.filter((k) => !!config.routes[k]?.apiKey),
     hasKey: !!config.apiKey,
+    keySaved: !!encryptedKey,
+    codexFound,
     source,
     metrics,
     modelIssue,
@@ -98,7 +187,15 @@ function sync() {
     analyzing: !!background,
   }
   push({ kind: 'view', data })
-  const key = [session.status, config.mic, source?.id].join('/')
+  const key = [
+    session.status,
+    config.mic,
+    config.sound,
+    session.frequencyOverride,
+    config.frequency,
+    session.quietUntil,
+    source?.id,
+  ].join('/')
   if (tray && key !== lastMenu) {
     lastMenu = key
     const active = session.status === 'running'
@@ -121,6 +218,29 @@ function sync() {
                 label: active ? '暂停陪伴' : '继续陪伴',
                 click: () => handle({ type: active ? 'pause' : 'resume' }),
               },
+              ...(active
+                ? [
+                    {
+                      label: config.mic ? '关闭麦克风' : '打开麦克风',
+                      enabled: config.cloudAsr || data.localVoice,
+                      click: () => {
+                        void settings({ mic: !config.mic }).catch(() => notify('麦克风设置未能保存。'))
+                      },
+                    },
+                    {
+                      label: config.sound ? '关闭朗读' : '开启朗读',
+                      click: () => {
+                        void settings({ sound: !config.sound }).catch(() => notify('朗读设置未能保存。'))
+                      },
+                    },
+                    ...(session.frequencyOverride
+                      ? [{ label: '恢复搭话偏好', click: () => runtime.restoreFrequency() }]
+                      : config.frequency !== 'quiet'
+                        ? [{ label: '安静 10 分钟', click: () => runtime.quietForTenMinutes() }]
+                        : []),
+                    ...(source ? [{ label: '停止共享画面', click: () => handle({ type: 'source' }) }] : []),
+                  ]
+                : []),
               { label: '结束陪伴', click: () => handle({ type: 'end' }) },
             ]),
         { type: 'separator' },
@@ -129,33 +249,66 @@ function sync() {
     )
   }
 }
-async function checkLocal() {
-  const id = ++checking
-  modelIssue = undefined
-  sync()
-  if (config.baseUrl !== defaults.baseUrl) return
+function requireConnection(next: Settings) {
+  if (next.provider === 'api' && !next.apiKey) throw Error('请先填写 API Key，或选择临时使用 Codex。')
+  if (next.provider === 'api' && services.some((k) => next.routes[k] && !next.routes[k]?.apiKey))
+    throw Error('独立地址需填写独立密钥，未填写时不会使用主密钥。')
+  if (next.provider === 'codex' && !codexFound) throw Error('未找到 Codex CLI，请改用 API Key。')
+}
+
+async function testConnection(patch: Partial<Settings>, voice = false) {
+  if (runtime.snapshot().status !== 'idle') throw Error('请先结束陪伴再测试。')
+  const next = updateSettings(config, patch)
+  requireConnection(next)
+  probe?.abort()
+  const ctl = (probe = new AbortController())
   try {
-    const r = await fetch(config.baseUrl + '/models', {
-      signal: AbortSignal.timeout(3500),
-      redirect: 'error',
-    })
-    if (!r.ok) throw Error()
-    const body = await r.json()
-    if (id !== checking) return
-    const ids = body.data.map((m: { id: string }) => m.id)
-    const missing = [config.chatModel, config.visionModel].find(
-      (name) => !ids.includes(name) && !ids.includes(name + ':latest'),
-    )
-    if (missing) modelIssue = '缺少本机模型 ' + missing + '，请先运行 ollama pull ' + missing
-  } catch {
-    if (id === checking) modelIssue = '未连接到本机 Ollama，请启动服务后重试。'
+    if (voice && next.provider === 'api' && next.voiceMode !== 'file') {
+      const channel = new LiveVoice(next, () => {})
+      const stop = () => channel.close()
+      ctl.signal.addEventListener('abort', stop, { once: true })
+      const timer = setTimeout(stop, 12000)
+      try {
+        await channel.connected()
+        return
+      } finally {
+        clearTimeout(timer)
+        channel.close()
+      }
+    }
+    const test = new Perception(next, () => {})
+    let valid = false
+    for await (const line of test.chat(
+      {
+        action: 'RESPOND',
+        text: '这是连接测试，请只回答收到。',
+        recent: [],
+        memories: [],
+        name: 'AWY',
+        style: '简短',
+      },
+      ctl.signal,
+    )) {
+      if (line.trim()) valid = true
+    }
+    if (!valid) throw Error('没有收到测试回复。')
+  } catch (e) {
+    if (ctl.signal.aborted) return
+    throw Error(e instanceof Error && /^[\u4e00-\u9fa5]/.test(e.message) ? e.message : '对话连接测试失败。')
+  } finally {
+    if (ctl === probe) probe = undefined
   }
-  if (id === checking) sync()
 }
 
 function stopAsr() {
   asr?.abort()
   asr = undefined
+  live?.close()
+  live = undefined
+  responding?.close()
+  responding = undefined
+  partial = ''
+  provider?.drop()
 }
 function stopSampling() {
   clearTimeout(nextFrame)
@@ -207,7 +360,10 @@ async function freshScene(signal: AbortSignal) {
     if (ctl.signal.aborted) return
     return scene
   } catch (e) {
-    if (!signal.aborted && !ctl.signal.aborted) sampleFailure(e, true)
+    if (!signal.aborted && !ctl.signal.aborted) {
+      runtime.clearScene(true)
+      sampleFailure(e, true)
+    }
     return undefined
   } finally {
     if (requested === ctl) requested = undefined
@@ -216,47 +372,91 @@ async function freshScene(signal: AbortSignal) {
 }
 async function recognize(wav: Uint8Array) {
   if (!config.mic || !running() || !runtime.snapshot().listening) return
-  stopAsr()
+  if (asr) return
   const ctl = (asr = new AbortController())
+  const stream = live
   const start = Date.now()
-  const model = config.cloudAsr ? config.asrModel : 'whisper.cpp'
+  const model = stream ? config.streamModel : config.cloudAsr ? config.asrModel : 'whisper.cpp'
+  const pinned = provider
+  if (source && !shielding()) pinned.pin(source.id)
+  sync()
   try {
-    const text = await transcribe(
-      wav,
-      config.cloudAsr
-        ? {
-            mode: 'cloud',
-            model,
-            apiKey: config.apiKey,
-            baseUrl: config.baseUrl,
-          }
-        : { mode: 'local' },
-      ctl.signal,
-    )
-    if (ctl !== asr) return
+    const text = stream
+      ? await stream.finish()
+      : await transcribe(
+          wav,
+          config.cloudAsr
+            ? {
+                mode: 'cloud',
+                model,
+                ...destination(config, 'asr'),
+              }
+            : { mode: 'local' },
+          ctl.signal,
+        )
+    if (asr !== ctl) return
+    asr = undefined
+    partial = ''
+    live = undefined
     record({ kind: 'asr', model, ms: Date.now() - start, ok: true })
-    if (text) void runtime.message(text)
-    else runtime.speechCancel()
+    if (!text) {
+      runtime.speechCancel()
+      return
+    }
+    if (stream?.native) responding = stream
+    else stream?.close()
+    await runtime.message(text)
   } catch (e) {
-    if (ctl !== asr) return
+    if (asr !== ctl) return
+    asr = undefined
+    partial = ''
+    live = undefined
     record({ kind: 'asr', model, ms: Date.now() - start, ok: false })
     runtime.speechCancel()
     notify(e instanceof Error ? e.message : '没有听清，请再说一遍。')
   } finally {
-    if (ctl === asr) {
-      asr = undefined
+    stream?.close()
+    if (responding === stream) responding = undefined
+    if (!ctl.signal.aborted && !runtime.snapshot().listening) {
+      pinned.drop()
       schedule(config.sampleSeconds * 1000)
     }
   }
 }
-function settings(patch: Partial<Settings>) {
+async function settings(patch: Partial<Settings>, saveKey?: boolean) {
+  if (saving) throw Error('正在保存，请稍等。')
+  saving = true
+  try {
+    await writeSettings(patch, saveKey)
+  } finally {
+    saving = false
+  }
+}
+async function writeSettings(patch: Partial<Settings>, saveKey?: boolean) {
   const next = updateSettings(config, patch)
   const resample = next.sampleSeconds !== config.sampleSeconds
   const connection = (
-    ['baseUrl', 'apiKey', 'chatModel', 'visionModel', 'cloudAsr', 'asrModel'] as const
+    [
+      'provider',
+      'baseUrl',
+      'apiKey',
+      'chatModel',
+      'visionModel',
+      'cloudAsr',
+      'asrModel',
+      'routes',
+      'voiceMode',
+      'ttsMode',
+      'ttsModel',
+      'ttsVoice',
+      'ttsSpeed',
+      'realtimeModel',
+      'realtimeVoice',
+      'streamModel',
+    ] as const
   ).some((k) => config[k] !== next[k])
   if (connection && runtime.snapshot().status !== 'idle') throw Error('更换模型前，请先结束本次陪伴。')
-  const { apiKey: _, ...saved } = next
+  const saved = await serialize(next, saveKey ?? !!encryptedKey)
   writeFileSync(settingsPath + '.tmp', JSON.stringify(saved, null, 2), { mode: 0o600 })
   renameSync(settingsPath + '.tmp', settingsPath)
   if (config.mic && !next.mic) {
@@ -265,26 +465,39 @@ function settings(patch: Partial<Settings>) {
     schedule()
   }
   if (config.sound && !next.sound) {
-    push({ kind: 'stop' })
+    stopAudio()
     runtime.playing(false)
   }
   config = next
+  encryptedKey = saved.encryptedKey
+  if (patch.frequency !== undefined) runtime.restoreFrequency()
   if (connection) {
     source = undefined
     choices = []
-    void checkLocal()
+    modelIssue = undefined
   }
   if (connection || resample) {
     stopSampling()
-    provider = new Perception(config, record)
+    provider = models()
     schedule()
   }
   runtime.configure(config)
 }
 function handle(a: Action) {
   switch (a.type) {
+    case 'cancelProbe':
+      probe?.abort()
+      break
+    case 'probe':
+      return testConnection(a.patch, a.voice)
+    case 'quiet':
+      runtime.quietForTenMinutes()
+      break
+    case 'restoreFrequency':
+      runtime.restoreFrequency()
+      break
     case 'refresh':
-      void checkLocal()
+      sync()
       break
     case 'hide':
       win.hide()
@@ -297,16 +510,19 @@ function handle(a: Action) {
       break
     case 'start':
       if (runtime.snapshot().status !== 'idle') return
-      provider = new Perception(config, record)
+      if (saving) throw Error('请先完成保存。')
+      requireConnection(config)
+      probe?.abort()
+      provider = models()
       runtime.start(config)
       schedule()
-      void checkLocal()
+      modelIssue = undefined
       break
     case 'pause':
       stopAsr()
       stopSampling()
       runtime.pause()
-      provider = new Perception(config, record)
+      provider = models()
       break
     case 'resume':
       runtime.resume()
@@ -318,7 +534,7 @@ function handle(a: Action) {
       source = undefined
       choices = []
       runtime.end()
-      provider = new Perception(config, record)
+      provider = models()
       sync()
       break
     case 'interrupt':
@@ -331,7 +547,25 @@ function handle(a: Action) {
         stopAsr()
         stopSampling()
         runtime.speechStart()
+        if (config.provider === 'api' && config.voiceMode !== 'file') {
+          try {
+            const channel: LiveVoice = new LiveVoice(config, (delta) => {
+              if (live === channel) {
+                partial = (partial + delta).slice(-220)
+                sync()
+              }
+            })
+            live = channel
+          } catch {
+            runtime.speechCancel()
+            notify('无法连接实时语音，请检查配置。')
+            schedule()
+          }
+        }
       }
+      break
+    case 'samples':
+      if (running() && config.mic && !asr) live?.append(a.bytes)
       break
     case 'wav':
       void recognize(a.wav)
@@ -339,8 +573,7 @@ function handle(a: Action) {
     case 'micFailed':
       stopAsr()
       runtime.speechCancel()
-      settings({ mic: false })
-      break
+      return settings({ mic: false })
     case 'panel':
       protectPanel(a.active)
       break
@@ -352,18 +585,20 @@ function handle(a: Action) {
       void runtime.message(a.text).finally(() => schedule(config.sampleSeconds * 1000))
       break
     case 'settings':
-      settings(a.patch)
-      break
+      return settings(a.patch, a.saveKey)
     case 'forget':
       runtime.forget(a.text)
       break
     case 'source': {
+      if (a.id) requireConnection(config)
       const pick = choices.find((c) => c.id === a.id)
       if (a.id && !pick) throw Error('画面已失效，请重新选择。')
       stopSampling()
+      stopAsr()
+      runtime.speechCancel()
       choices = []
       source = pick
-      provider = new Perception(config, record)
+      provider = models()
       runtime.clearScene()
       schedule()
       break
@@ -376,10 +611,28 @@ function show() {
     win.focus()
   }
 }
-function boot() {
+async function boot() {
   if (existsSync(settingsPath)) {
     try {
-      config = updateSettings(defaults, JSON.parse(readFileSync(settingsPath, 'utf8')))
+      const saved = JSON.parse(readFileSync(settingsPath, 'utf8'))
+      // Never switch an old local setup to a cloud service automatically.
+      const { name, style, remember, mic, sound, frequency, voice, sampleSeconds } = saved
+      const pref = { name, style, remember, mic, sound, frequency, voice, sampleSeconds }
+      config = updateSettings(
+        defaults,
+        saved.provider
+          ? { ...saved, apiKey: '' }
+          : Object.fromEntries(Object.entries(pref).filter(([, v]) => v !== undefined)),
+      )
+      config = mask(config)
+      if (saved.provider && typeof saved.encryptedKey === 'string' && saved.encryptedKey) {
+        encryptedKey = saved.encryptedKey
+        try {
+          config = await unlock(config, saved)
+        } catch {
+          modelIssue = '无法解锁密钥，请在模型连接中重新填写。'
+        }
+      }
     } catch {
       log('INVALID_SETTINGS')
     }
@@ -438,24 +691,21 @@ function boot() {
   win.once('ready-to-show', show)
   tray = new Tray(icon.resize({ width: 20, height: 20 }))
   if (process.platform !== 'darwin') tray.on('click', show)
-  provider = new Perception(config, record)
+  provider = models()
   runtime = new Runtime(join(root, 'memory.sqlite'), {
     freshScene,
-    chat: (input, signal) => provider.chat(input, signal),
+    canComment: (signal) =>
+      source && !shielding() ? provider.stillCurrent(source.id, signal) : Promise.resolve(false),
+    chat: converse,
     log,
-    speak: (text) => {
-      if (!config.sound) return false
-      push({ kind: 'say', text, seq: ++audioSeq })
-    },
-    stopAudio: () => {
-      audioSeq++
-      push({ kind: 'stop' })
-    },
+    speak,
+    stopAudio,
     changed: sync,
     error: notify,
   })
   ipcMain.handle('action', (_, command: Action) => handle(command))
   ipcMain.handle('sources', async () => {
+    requireConnection(config)
     const sources = (await listSources()).filter((s) => s.id !== win.getMediaSourceId())
     choices = sources.map(({ id, name }) => ({ id, name }))
     return sources
@@ -471,6 +721,7 @@ else {
   app.on('activate', show)
   app.on('before-quit', () => {
     terminating = true
+    probe?.abort()
     stopSampling()
     stopAsr()
     runtime?.close()

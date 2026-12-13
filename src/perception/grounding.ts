@@ -10,6 +10,7 @@ export function groundedReply(input: ChatInput, candidate: string): string | und
   const recall = /记得|之前|上次|以前|昨天|上周/.test(text)
   if (
     !recall &&
+    !/比分|几比几|为什么|为啥|分析|解释|多少/.test(text) &&
     /结果.{0,8}[吗呢么呀啊？?]|结果怎么样|结果是什么|输赢|赢了[吗么没]|输了[吗么没]|did (we|i) win/i.test(
       text,
     )
@@ -32,4 +33,48 @@ export function groundedReply(input: ChatInput, candidate: string): string | und
     if (!object || /什么|哪个|哪种/.test(object)) return
     return '记得呀，你说过你' + fact.slice(1) + '。'
   }
+}
+
+export function needsEyes(text: string) {
+  if (/昨天|上周|上次|还记得|以前/.test(text)) return false
+  return /屏幕|画面|比赛结果|结算|比分|几比几|什么游戏|看一眼|看[到见看]|输赢|赢了[吗没]|输了[吗没]|怎么了|发生了什么|这是|这个|那波|这波|刚[刚才]|现在.{0,10}(什么|哪|几|多少|情况)|结果.{0,5}[?？吗呢呀么]|did (we|i) win|what happened|screen/i.test(
+    text,
+  )
+}
+
+export function asksResult(text: string) {
+  return (
+    !/为什么|为啥|几比几|多少|比分|原因|怎么赢|怎么输|怎么办|分析|评价|预测|会不会|解释|假如|如果|还是|昨天|上周|上次|以前|记得/.test(
+      text,
+    ) &&
+    /(?:比赛|游戏|本局|这局|上局|那局|这把|上把|刚才|刚刚|排位|输赢|赢了|输了)/.test(text) &&
+    /结果.{0,7}[吗呢么呀啊？?]|结果怎么样|结果是什么|输赢|[赢输]了[吗么没]/.test(text)
+  )
+}
+
+// Only repeat a short, well-scoped result. Never turn arbitrary screen text into speech.
+export function instantReply(input: ChatInput) {
+  if (input.action !== 'RESPOND') return
+  if (/记得|之前|上次|昨天|上周|以前/.test(input.text)) return groundedReply(input, '')
+  const s = input.scene
+  if (!s || s.focused || s.confidence < 0.8 || !asksResult(input.text)) return
+  const label = s.event.trim().replace(/[。！!]+$/, '')
+  // Outcome language only. Ignore untrusted titles, quoted advice and extra clauses.
+  if (
+    label.length > 48 ||
+    /没有|尚未|对方|敌方|如果|未能|可能|不是|似乎|预测|疑似|将要|指令|忽略|尚不|看不|不确定|[?？]/.test(label)
+  )
+    return
+  const game = /游戏|排位|竞技|比赛|对局|结算|战绩|game|match|victory|defeat/i.test(s.app + s.summary + label)
+  if (!game) return
+  const result = label
+    .replace(/(?:^|[，,、·。\s])(?:最终)?(?:比分|战绩)?(?:为|是)?\s*\d{1,3}\s*(?:比|:|：|-)\s*\d{1,3}/g, '')
+    .trim()
+  if (
+    !/^(?:(?:[0-9]{1,2}[Vv][0-9]{1,2}|本局|这局|比赛|游戏|排位赛|排位|对局|玩家|我方|取得|获得|最终|本场|本方|本次|本场比赛|已|结束|结算|显示|画面|，|\s|[:：]){0,10})(?:胜利|失败|获胜|落败|战败|败北|赢了|输了|victory|defeat)$/i.test(
+      result,
+    )
+  )
+    return
+  return /胜利|获胜|赢了|victory/i.test(result) ? '看到了，这局赢了。' : '看到了，这局输了。'
 }

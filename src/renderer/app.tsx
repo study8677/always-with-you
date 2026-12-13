@@ -1,3 +1,6 @@
+import { destinations } from '../settings'
+import { PcmPlayer } from '../voice/pcm'
+import { realtimePcm } from '../voice/vad'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
@@ -32,16 +35,8 @@ import {
   Radio,
 } from 'lucide-react'
 import { Microphone, Speaker, listVoices } from '../voice/renderer'
-import {
-  defaults,
-  type Bridge,
-  type View,
-  type Action,
-  type Memory,
-  type Settings,
-  type Source,
-} from '../shared'
-import { isLocal } from '../settings'
+import { type Bridge, type View, type Action, type Memory, type Settings, type Source } from '../shared'
+import { ConnectionPanel } from './connection'
 import './style.css'
 
 declare global {
@@ -74,6 +69,8 @@ const frequencies = {
 } as const
 
 let seq = 0
+let streamInput = false
+const pcm = new PcmPlayer((active, id) => void send({ type: 'playing', active, seq: id }))
 const audio = new Speaker({
   onStart: () => void send({ type: 'playing', seq, active: true }),
   onEnd: () => void send({ type: 'playing', seq, active: false }),
@@ -83,7 +80,11 @@ const audio = new Speaker({
   },
 })
 const mic = new Microphone({
+  onFrame(frame) {
+    if (streamInput) void send({ type: 'samples', bytes: realtimePcm(frame) })
+  },
   onStart() {
+    pcm.stop()
     audio.stop()
     void send({ type: 'speech' })
   },
@@ -165,8 +166,7 @@ function MemoryPanel({ v }: { v: View }) {
         <Switch active={v.settings.remember} />
       </button>
       <p className="hint">
-        只在这台电脑上保存你的偏好、约定和重要经历。
-        {!isLocal(v.settings.baseUrl) && '对话时会把相关记忆发给你配置的模型。'}
+        只在这台电脑上保存你的偏好、约定和重要经历。 对话时会把相关记忆发给你配置的模型。
       </p>
       {!list.length ? (
         <div className="empty">
@@ -212,11 +212,10 @@ function MemoryPanel({ v }: { v: View }) {
   )
 }
 
-function SettingsPanel({ v, close }: { v: View; close: () => void }) {
-  const [tab, select] = useState(0)
+function SettingsPanel({ v, close, connection }: { v: View; close: () => void; connection: boolean }) {
+  const [tab, select] = useState(connection ? 1 : 0)
   const [form, set] = useState(v.settings)
   const [voices, setVoices] = useState(listVoices)
-  const [removeKey, setRemove] = useState(false)
   const [msg, error] = useState('')
   const [preview] = useState(() => new Speaker({ onError: error }))
   useEffect(() => {
@@ -228,37 +227,25 @@ function SettingsPanel({ v, close }: { v: View; close: () => void }) {
     }
   }, [])
   const change = (val: Partial<Settings>) => set((f) => ({ ...f, ...val }))
-  const locked = v.session.status !== 'idle'
-  let remote = false
-  try {
-    remote = !isLocal(form.baseUrl)
-  } catch {
-    remote = true
-  }
   async function apply() {
-    const { apiKey, sound, mic, frequency, remember, ...patch } = form
+    const { name, style, voice, sampleSeconds } = form
     try {
-      await api.action({ type: 'settings', patch: { ...patch, ...(apiKey || removeKey ? { apiKey } : {}) } })
+      await api.action({ type: 'settings', patch: { name, style, voice, sampleSeconds } })
       close()
     } catch (e) {
       error(niceError(e))
     }
   }
-  const field = (
-    label: string,
-    key: 'name' | 'style' | 'baseUrl' | 'chatModel' | 'visionModel' | 'asrModel' | 'apiKey',
-    max = 100,
-    ph = '',
-  ) => (
+  const field = (label: string, key: 'name' | 'style', max = 100, ph = '') => (
     <label>
       {label}
       <input
         autoComplete="off"
-        type={key === 'apiKey' ? 'password' : 'text'}
+        type="text"
         maxLength={max}
         value={form[key]}
         placeholder={ph}
-        onChange={(e) => change({ [key]: e.target.value, ...(key === 'baseUrl' ? { apiKey: '' } : {}) })}
+        onChange={(e) => change({ [key]: e.target.value })}
       />
     </label>
   )
@@ -326,71 +313,11 @@ function SettingsPanel({ v, close }: { v: View; close: () => void }) {
           <p className="hint">静止画面会自动降频。你开口提问时，{form.name}会再看一眼。</p>
         </>
       )}
-      {tab === 1 && (
-        <>
-          {locked && <p className="hint accent">结束陪伴后可以更换模型连接。</p>}
-          <fieldset disabled={locked}>
-            {field('模型服务地址 · OpenAI 兼容', 'baseUrl', 500)}
-            <div className="flex">
-              {field('对话模型', 'chatModel')}
-              {field('视觉模型', 'visionModel')}
-            </div>
-            {field(
-              'API 密钥 · 仅本次运行有效',
-              'apiKey',
-              1024,
-              v.hasKey && !removeKey && v.settings.baseUrl === form.baseUrl
-                ? '已设置，留空保持不变'
-                : '本机 Ollama 无需填写',
-            )}
-            {v.hasKey && !removeKey && (
-              <button
-                className="text"
-                onClick={() => {
-                  setRemove(true)
-                  change({ apiKey: '' })
-                }}
-              >
-                清除密钥
-              </button>
-            )}
-            <label>
-              语音识别
-              <select
-                value={form.cloudAsr ? 'cloud' : 'local'}
-                onChange={(e) => change({ cloudAsr: e.target.value === 'cloud' })}
-              >
-                <option value="local">本机 Whisper · {v.localVoice ? '已就绪' : '待安装'}</option>
-                <option value="cloud">使用上方服务的音频转录接口</option>
-              </select>
-            </label>
-            {form.cloudAsr && field('转录模型', 'asrModel')}
-            <button
-              className="text"
-              onClick={() => {
-                const { baseUrl, visionModel, chatModel, apiKey, cloudAsr, asrModel } = defaults
-                change({ baseUrl, visionModel, chatModel, apiKey, cloudAsr, asrModel })
-                setRemove(true)
-              }}
-            >
-              恢复本机模型
-            </button>
-          </fieldset>
-          <p className={'hint ' + (remote ? 'accent' : '')}>
-            {remote
-              ? '对话、相关记忆和你选择共享的画面' +
-                (form.cloudAsr ? '、语音片段' : '') +
-                '会发往上方服务，可能产生费用。切换地址会清除旧密钥。'
-              : '本机模式需要启动 Ollama 并安装对应模型。音频识别默认使用 whisper-cli。'}
-          </p>
-          {v.modelIssue && <p className="hint accent">{v.modelIssue}</p>}
-        </>
-      )}
+      {tab === 1 && <ConnectionPanel v={v} api={api} close={close} />}
       {tab === 2 && (
         <>
           <p className="hint">
-            本次启动最近 100 次调用，耗时包括模型加载。费用
-            {isLocal(v.settings.baseUrl) ? '取决于本机服务是否转发到云端' : '按服务商实际账单结算'}。
+            本次启动最近 100 次调用，耗时包括模型加载。费用 按服务商实际账单或 Codex 使用额度计算。
           </p>
           {!v.metrics.length && (
             <div className="empty">
@@ -400,7 +327,13 @@ function SettingsPanel({ v, close }: { v: View; close: () => void }) {
           )}
           {v.metrics.map((m, i) => (
             <div className="metric" key={i}>
-              <b>{{ chat: '聊天', vision: '看画面', asr: '听声音' }[m.kind]}</b>
+              <b>
+                {
+                  { chat: '聊天', vision: '看画面', asr: '转写', realtime: '实时对话', tts: '合成声音' }[
+                    m.kind
+                  ]
+                }
+              </b>
               <span>{m.model}</span>
               <small>
                 {m.ok ? '完成' : '中止或失败'} · {m.ms} ms{' '}
@@ -417,7 +350,7 @@ function SettingsPanel({ v, close }: { v: View; close: () => void }) {
           {msg}
         </p>
       )}
-      {tab !== 2 && (
+      {tab === 0 && (
         <footer>
           <button className="primary" onClick={apply}>
             保存设置
@@ -453,12 +386,7 @@ function Choose({ v, close, start }: { v: View; close: () => void; start: boolea
   }
   return (
     <>
-      <p className="hint">
-        {isLocal(v.settings.baseUrl)
-          ? '所选画面将发往本机模型地址。'
-          : '所选画面会发往 ' + new URL(v.settings.baseUrl).hostname + '。'}
-        可随时停止共享，暂停时也会停止采集。{start && v.settings.mic && '开始后将打开麦克风。'}
-      </p>
+      <p className="hint">{destinations(v.settings)}。 可随时停止共享，暂停时也会停止采集。</p>
       {!items && !loading && !message && (
         <button className="listitem choose" onClick={load}>
           <Monitor />
@@ -588,12 +516,13 @@ function Time({ start, active }: { start: number; active: boolean }) {
     </time>
   )
 }
-type Sheet = 'memory' | 'settings' | 'source' | 'start' | 'frequency' | 'lines' | 'info'
+type Sheet = 'connect' | 'memory' | 'settings' | 'source' | 'start' | 'frequency' | 'lines' | 'info'
 function App() {
   const [view, update] = useState<View>()
   const [sheet, setSheet] = useState<Sheet>()
   async function open(name: Sheet) {
-    if (await send({ type: 'panel', active: true })) setSheet(name)
+    if (await send({ type: 'panel', active: true }))
+      setSheet(name === 'source' && view?.session.status === 'idle' && !ready ? 'connect' : name)
   }
   const [notice, warn] = useState('')
   const [micLive, setLive] = useState(false)
@@ -608,7 +537,12 @@ function App() {
       if (message.kind === 'view') {
         update(message.data)
         voice.current = message.data.settings.voice
-      } else if (message.kind === 'stop') audio.stop()
+        const cfg = message.data.settings
+        streamInput = cfg.provider === 'api' && cfg.voiceMode !== 'file'
+      } else if (message.kind === 'stop') {
+        audio.stop()
+        pcm.stop()
+      } else if (message.kind === 'pcm') pcm.push(message.seq, message.chunk, message.done)
       else if (message.kind === 'say') {
         seq = message.seq
         audio.push(message.text, voice.current)
@@ -650,20 +584,31 @@ function App() {
   const idle = s.status === 'idle'
   const couldListen = localVoice || c.cloudAsr
   const paused = s.status === 'paused'
-  const local = isLocal(c.baseUrl)
+  const codex = c.provider === 'codex'
+  const ready = codex ? view.codexFound : view.hasKey
+  const activeFrequency = s.frequencyOverride ?? c.frequency
+  const until = s.quietUntil
+    ? new Date(s.quietUntil).toLocaleTimeString('zh-CN', {
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      })
+    : ''
   const textOnly = !c.mic || !couldListen
   const err = modelIssue || (c.mic && !couldListen ? '未安装本机语音识别，仍可打字聊天。' : '')
   const label = paused
     ? '已暂停'
     : s.speaking
       ? '正在说话'
-      : s.listening
-        ? '在听你说'
-        : s.thinking
-          ? '想一想…'
-          : micLive
-            ? '在听呢'
-            : '陪伴中'
+      : view.transcribing
+        ? '正在转写'
+        : s.listening
+          ? '在听你说'
+          : s.thinking
+            ? '想一想…'
+            : micLive
+              ? '在听呢'
+              : '陪伴中'
   const last = s.lines.at(-1)
   const title = idle
     ? '嗨，我是' + c.name
@@ -671,11 +616,13 @@ function App() {
       ? '等你回来'
       : s.speaking
         ? c.name + '说'
-        : s.thinking
-          ? '让我想想'
-          : s.listening
-            ? '你说，我听着'
-            : c.name + '在这里'
+        : view.transcribing
+          ? '正在听清这句话'
+          : s.thinking
+            ? '让我想想'
+            : s.listening
+              ? '你说，我听着'
+              : c.name + '在这里'
   const line = idle
     ? '打游戏、看视频，或者一起发会儿呆。'
     : paused
@@ -689,20 +636,31 @@ function App() {
           : micLive
             ? '直接跟我说话就好，随时可以打断我。'
             : '正在连接麦克风…'
-  const frequency = frequencies[c.frequency]
+  const frequency = frequencies[activeFrequency]
   const sound = () => save({ sound: !c.sound })
   const toggle = () => {
     warn('')
+    if (idle && !ready) {
+      void open('connect')
+      return
+    }
     if (idle && !source) {
       open('start')
       return
     }
     void send({ type: idle ? 'start' : paused ? 'resume' : 'pause' })
   }
-  const privacy = local ? '本机模型' : '外部模型'
+  const privacy = !ready
+    ? '配置 API Key'
+    : codex
+      ? 'Codex · 临时'
+      : (c.voiceMode === 'native' ? '实时语音' : c.voiceMode === 'stream' ? '流式转写' : 'API') +
+        ' · ' +
+        new URL(c.baseUrl).host
   const dialogTitle = {
     memory: '我们的记忆',
     settings: '设置',
+    connect: '模型连接',
     source: '共享画面',
     start: '想一起看点什么？',
     frequency: '主动搭话',
@@ -757,8 +715,8 @@ function App() {
               </svg>
             )}
           </h1>
-          <p className="sub" title={line} aria-live="polite">
-            {line}
+          <p className="sub" aria-live="polite">
+            {view.partial || (view.transcribing ? '语音识别中，随时可以打断。' : line)}
           </p>
           <div className="actions">
             <button className="primary" onClick={toggle}>
@@ -783,7 +741,7 @@ function App() {
             >
               {c.sound ? <Volume2 /> : <VolumeX />}
             </button>
-            {(s.speaking || s.thinking) && (
+            {(s.speaking || s.thinking || view.transcribing) && (
               <button
                 className="glass"
                 aria-label="打断"
@@ -814,7 +772,10 @@ function App() {
                   ? s.scene?.summary || '等待画面识别…'
                   : '语音与画面'}
           </h2>
-          <button onClick={() => open('info')}>
+          <button
+            className={ready ? 'provider-status' : 'provider-status setup'}
+            onClick={() => open(idle ? 'connect' : 'info')}
+          >
             <ShieldCheck />
             {privacy}
           </button>
@@ -862,7 +823,9 @@ function App() {
             </span>
             <span className="copy">
               <b>主动搭话</b>
-              <small>{frequency[0]}</small>
+              <small>
+                {until ? '安静至 ' + until : (s.frequencyOverride ? '本次 · ' : '') + frequency[0]}
+              </small>
             </span>
             <ChevronDown />
           </button>
@@ -875,7 +838,7 @@ function App() {
           {!notice && (
             <>
               <button onClick={() => send({ type: 'refresh' })}>重试</button>
-              <button onClick={() => open('settings')}>查看设置</button>
+              <button onClick={() => open('connect')}>查看设置</button>
             </>
           )}{' '}
           {notice && (
@@ -886,15 +849,51 @@ function App() {
         </aside>
       )}
       {sheet && (
-        <Dialog title={dialogTitle[sheet]} close={close} wide={sheet === 'source' || sheet === 'settings'}>
+        <Dialog
+          title={dialogTitle[sheet]}
+          close={close}
+          wide={sheet === 'source' || sheet === 'settings' || sheet === 'connect'}
+        >
           {run && source?.id.startsWith('screen:') && (
             <p className="hint accent">为保护隐私，弹窗打开时暂停整屏采集。</p>
           )}
-          {sheet === 'settings' && <SettingsPanel v={view} close={close} />}
+          {(sheet === 'settings' || sheet === 'connect') && (
+            <SettingsPanel v={view} close={close} connection={sheet === 'connect'} />
+          )}
           {sheet === 'memory' && <MemoryPanel v={view} />}
           {sheet === 'lines' && <Transcript v={view} />}
           {(sheet === 'source' || sheet === 'start') && (
             <Choose v={view} close={close} start={sheet === 'start'} />
+          )}
+          {sheet === 'frequency' && run && (
+            <div className="quietControl">
+              {s.frequencyOverride ? (
+                <button
+                  className="text"
+                  onClick={async () => {
+                    if (await send({ type: 'restoreFrequency' })) close()
+                  }}
+                >
+                  <RefreshCw />
+                  恢复原偏好 · {frequencies[c.frequency][0]}
+                </button>
+              ) : (
+                activeFrequency !== 'quiet' && (
+                  <button
+                    className="text"
+                    onClick={async () => {
+                      if (await send({ type: 'quiet' })) close()
+                    }}
+                  >
+                    <Moon />
+                    安静 10 分钟
+                  </button>
+                )
+              )}
+              <p className="hint">
+                {until ? '安静至 ' + until + '。' : ''}也可以说「安静一会儿」或「可以主动聊了」。
+              </p>
+            </div>
           )}
           {sheet === 'frequency' &&
             (Object.keys(frequencies) as Settings['frequency'][]).map((key) => {
@@ -903,7 +902,7 @@ function App() {
                 <button
                   className="listitem"
                   key={key}
-                  aria-pressed={c.frequency === key}
+                  aria-pressed={activeFrequency === key}
                   onClick={async () => {
                     if (await save({ frequency: key })) close()
                   }}
@@ -913,22 +912,14 @@ function App() {
                     <b>{name}</b>
                     <small>{note}</small>
                   </span>
-                  {c.frequency === key && <Check />}
+                  {activeFrequency === key && <Check />}
                 </button>
               )
             })}
           {sheet === 'info' && (
             <>
-              <p>
-                画面与对话交给 <b>{new URL(c.baseUrl).host}</b> 处理。
-                {local
-                  ? '这是本机地址。如果你使用转发服务或云模型，数据仍可能离开电脑。'
-                  : '你选择共享的画面、对话和相关记忆会发往此服务。'}
-              </p>
-              <p>
-                {c.cloudAsr ? '语音片段也会发到上方服务识别。' : '语音由本机 Whisper 识别。'}AWY
-                不保存原始音频和截图。启用记忆后，偏好和重要经历会保存在本机。
-              </p>
+              <p>{destinations(c)}。可能消耗额度。</p>
+              <p>语音由 AI 合成。AWY 不保存原始音频和截图。启用记忆后，偏好和重要经历会保存在本机。</p>
               <p>
                 暂停会停止采集和播放。陪伴时关掉窗口，AWY 会在{api.platform === 'darwin' ? '菜单栏' : '托盘'}
                 继续运行。结束陪伴后清空最近对话。
