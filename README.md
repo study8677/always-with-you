@@ -35,7 +35,13 @@
 
 ## 快速开始
 
-**v0.3.0 · 中文界面与语音 · 已在 Apple Silicon Mac 验证。** 当前从源码运行，Windows 尚未实机验证。
+**[下载 Mac 预览版 v0.3.1（DMG）](https://github.com/study8677/always-with-you/releases/download/v0.3.1/AWY-0.3.1-arm64-preview.dmg)** · [校验文件](https://github.com/study8677/always-with-you/releases/download/v0.3.1/AWY-0.3.1-arm64-preview.dmg.sha256) · [安装与录屏权限](docs/MAC.md)
+
+适用于 Apple Silicon 芯片和 macOS 13 及以上。打开 DMG，把 AWY 拖入「应用程序」，再打开 AWY。无需安装 Node.js，首次使用需要配置模型。界面与语音为中文，Windows 尚未实机验证。
+
+> 预览版使用临时签名，未经 Apple 公证。macOS 可能阻止首次启动，更新后可能需要重新授权。请先阅读[安装说明](docs/MAC.md)。
+
+### 从源码运行
 
 准备好 Git、Node.js 22.16 或更高版本和 npm。使用 API 时无需安装本地模型。
 
@@ -57,7 +63,7 @@ npm start
 
 第一次可以先关掉麦克风，点「开始陪伴」→「只聊天，不看画面」，从「最近对话」打字试聊。
 
-准备好一起看时，点「共享画面」并选择**单个窗口**。需要语音时，戴上耳机再打开麦克风。macOS 可能提示授予录屏或麦克风权限，开发版会显示为 Electron。若系统要求重启，退出应用后重新执行 `npm start`。
+准备好一起看时，点「共享画面」并选择**单个窗口**。需要语音时，戴上耳机再打开麦克风。macOS 可能提示授予录屏或麦克风权限，开发版会显示为 Electron。若系统要求重启，请完全退出再打开 AWY。开发版需要重新运行 `npm start`。
 
 > [!IMPORTANT]
 > **收起窗口后，陪伴仍在继续。** 想同时停止录音、取帧和朗读，请在菜单栏或托盘选择「暂停陪伴」。说「安静一会儿」只会暂时关闭主动搭话。
@@ -118,7 +124,7 @@ npm run test:api
 npm run test:live
 ```
 
-`npm run package` 在当前平台构建应用，随后可执行 `npm run test:package`。Apple Silicon Mac 的产物是 `release/mac-arm64/AWY.app`，使用本机临时签名，未做 Apple 公证。
+`npm run package` 在当前平台构建应用，随后可执行 `npm run test:package`。Apple Silicon Mac 的产物是 `release/mac-arm64/AWY.app`，可用 `npm run package:mac` 生成磁盘映像。固定证书和正式公证流程见 [Mac 打包说明](docs/MAC.md)。
 
 v0.3 通过了 79 项自动化测试。HTTP 和实时语音协议用本机模拟服务验证，另有真实 Codex 和本机模型的合成场景回放。**真实付费 API、真人游戏、耳机停声延迟和连续八小时运行尚未完成验收。** 模型可能误读画面或错过短暂事件。
 

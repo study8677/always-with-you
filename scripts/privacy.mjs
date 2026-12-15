@@ -21,9 +21,13 @@ try {
   await app.evaluate(({ desktopCapturer, nativeImage, systemPreferences }) => {
     const img = nativeImage.createFromBuffer(Buffer.alloc(100 * 100 * 4, 255), { width: 100, height: 100 })
     const status = systemPreferences.getMediaAccessStatus.bind(systemPreferences)
-    systemPreferences.getMediaAccessStatus = (type) => (type === 'screen' ? 'granted' : status(type))
+    globalThis.screenStatus = process.platform === 'darwin' ? 'denied' : 'granted'
+    globalThis.failPicker = true
+    systemPreferences.getMediaAccessStatus = (type) =>
+      type === 'screen' ? globalThis.screenStatus : status(type)
     globalThis.grabs = 0
     desktopCapturer.getSources = async (options) => {
+      if (globalThis.failPicker) throw Error('private fixture detail')
       if (options.types.length === 1) globalThis.grabs++
       return [{ id: 'screen:99:0', name: '仅供测试的屏幕', thumbnail: img }]
     }
@@ -66,6 +70,20 @@ try {
   )
   await click('关闭朗读')
   await click('共享画面')
+  const alert = w.getByRole('dialog').getByRole('alert')
+  const settings = w.getByRole('button', { name: '打开系统录屏设置' })
+  if (process.platform === 'darwin') {
+    await settings.waitFor()
+    assert.match(await alert.innerText(), /未允许 Electron 录屏.*重开无效/)
+    await app.evaluate(() => (globalThis.screenStatus = 'granted'))
+    await click('刷新')
+  }
+  await w.getByText(/暂时无法读取共享画面/).waitFor()
+  assert.equal(await settings.count(), 0)
+  assert(!(await alert.innerText()).includes('private fixture detail'))
+  assert.equal(await grabs(), 0)
+  await app.evaluate(() => (globalThis.failPicker = false))
+  await click('刷新')
   await w.getByText('仅供测试的屏幕').click()
   await click('开始陪伴')
   await w.getByText('正在聆听').waitFor()

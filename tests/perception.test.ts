@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import type { ChatInput, Metric } from '../src/shared'
 import { Perception } from '../src/perception'
-import { difference } from '../src/perception/screen'
+import { difference, ScreenError } from '../src/perception/screen'
 import { chatMessages, endpoint, parseScene, sentences } from '../src/perception/model'
 
 const cfg = {
@@ -144,6 +144,27 @@ test('cancelled capture does not send a late image', async (t) => {
   )
   await assert.rejects(() => local.observe('a', controller.signal), { name: 'AbortError' })
   assert.equal(upload.mock.callCount(), 0)
+})
+
+test('lost permission at the speech boundary preserves guidance without uploading or recapturing', async (t) => {
+  let calls = 0
+  const upload = t.mock.method(globalThis, 'fetch', async () => {
+    throw Error('unexpected upload')
+  })
+  const denied = new ScreenError('录屏授权失效', true)
+  const vision = new Perception(
+    cfg,
+    () => {},
+    async () => {
+      calls++
+      throw denied
+    },
+  )
+  vision.pin('a')
+  await assert.rejects(vision.observe('a', signal, true), (error) => error === denied)
+  assert.equal(calls, 1)
+  assert.equal(upload.mock.callCount(), 0)
+  vision.drop()
 })
 
 test('aborted analysis cannot replace a newer result even if provider ignores cancellation', async (t) => {

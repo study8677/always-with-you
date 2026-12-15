@@ -35,7 +35,15 @@ import {
   Radio,
 } from 'lucide-react'
 import { Microphone, Speaker, listVoices } from '../voice/renderer'
-import { type Bridge, type View, type Action, type Memory, type Settings, type Source } from '../shared'
+import {
+  type Bridge,
+  type View,
+  type Action,
+  type Memory,
+  type Settings,
+  type Source,
+  type SourceIssue,
+} from '../shared'
 import { ConnectionPanel } from './connection'
 import './style.css'
 
@@ -363,15 +371,18 @@ function SettingsPanel({ v, close, connection }: { v: View; close: () => void; c
 
 function Choose({ v, close, start }: { v: View; close: () => void; start: boolean }) {
   const [items, set] = useState<Source[]>()
-  const [message, error] = useState('')
+  const [issue, setIssue] = useState<SourceIssue>()
   const [loading, wait] = useState(false)
   async function load() {
     wait(true)
-    error('')
+    set(undefined)
+    setIssue(undefined)
     try {
-      set(await api.sources())
+      const result = await api.sources()
+      if (Array.isArray(result)) set(result)
+      else setIssue(result)
     } catch (e) {
-      error(niceError(e))
+      setIssue({ message: niceError(e), canOpenSettings: false })
     } finally {
       wait(false)
     }
@@ -387,7 +398,7 @@ function Choose({ v, close, start }: { v: View; close: () => void; start: boolea
   return (
     <>
       <p className="hint">{destinations(v.settings)}。 可随时停止共享，暂停时也会停止采集。</p>
-      {!items && !loading && !message && (
+      {!items && !loading && !issue && (
         <button className="listitem choose" onClick={load}>
           <Monitor />
           <span>
@@ -399,10 +410,12 @@ function Choose({ v, close, start }: { v: View; close: () => void; start: boolea
       )}
       {loading ? (
         <div className="empty">正在读取可共享的窗口…</div>
-      ) : message ? (
+      ) : issue ? (
         <div>
-          <p className="accent">{message}</p>
-          {api.platform === 'darwin' && (
+          <p className="accent" role="alert">
+            {issue.message}
+          </p>
+          {issue.canOpenSettings && api.platform === 'darwin' && (
             <button className="text" onClick={() => send({ type: 'privacy' })}>
               打开系统录屏设置
             </button>
@@ -422,7 +435,7 @@ function Choose({ v, close, start }: { v: View; close: () => void; start: boolea
         )
       )}
       <footer>
-        {(items || message) && (
+        {(items || issue) && (
           <button className="text" onClick={load}>
             <RefreshCw />
             刷新

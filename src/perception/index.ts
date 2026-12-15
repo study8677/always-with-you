@@ -1,7 +1,7 @@
 import { codexText } from './codex'
 import { groundedReply } from './grounding'
 import type { ChatInput, Metric, ModelConfig, Scene } from '../shared'
-import { capture, difference, type Frame } from './screen'
+import { capture, difference, ScreenError, type Frame } from './screen'
 import {
   PerceptionError,
   asksAboutScene,
@@ -14,7 +14,7 @@ import {
   type Usage,
 } from './model'
 
-export { listSources } from './screen'
+export { listSources, ScreenError } from './screen'
 
 type Analysis = { sourceId: string; pixels: Uint8Array; scene: Scene }
 type Observation = { scene?: Scene; delay: number }
@@ -56,13 +56,15 @@ async function* codexReply(input: ChatInput, signal: AbortSignal) {
 
 export class Perception {
   private latest?: Analysis
-  private snapshot?: { id: string; at: number; frame: Promise<Frame | undefined>; ctl: AbortController }
+  private snapshot?: { id: string; at: number; frame: Promise<Frame | ScreenError>; ctl: AbortController }
   private expiry?: ReturnType<typeof setTimeout>
   // Start OS capture at the audio boundary. Only a matching question may cause a network request.
   pin(id: string) {
     this.drop()
     const ctl = new AbortController()
-    const frame = waitForFrame(this.grab, id, ctl.signal).catch(() => undefined)
+    const frame = waitForFrame(this.grab, id, ctl.signal).catch((error) =>
+      error instanceof ScreenError ? error : new ScreenError('共享画面不可用，请重新选择。'),
+    )
     this.snapshot = { id, at: Date.now(), frame, ctl }
     this.expiry = setTimeout(() => this.drop(), 30_000)
     this.expiry.unref()
@@ -112,7 +114,7 @@ export class Perception {
         ? await waitForFrame(
             async () => {
               const captured = await pin.frame
-              if (!captured) throw new PerceptionError('共享画面不可用，请重新选择。')
+              if (captured instanceof ScreenError) throw captured
               return captured
             },
             sourceId,

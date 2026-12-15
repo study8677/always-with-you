@@ -4,7 +4,7 @@
   "description": "Always With You · 常驻式桌面 AI 伙伴",
   "author": "AWY",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.3.1",
   "main": "dist/main.js",
   "engines": {
     "node": ">=22.16.0"
@@ -20,7 +20,9 @@
     "test:dynamic": "npm run build && node scripts/dynamic-smoke.mjs",
     "test:privacy": "npm run build && node scripts/privacy.mjs",
     "test:desktop": "npm run build && node scripts/desktop.mjs",
-    "package": "npm run build && electron-builder --dir --publish never && node scripts/sign-local.mjs",
+    "package": "npm run build && node scripts/package.mjs",
+    "package:mac": "npm run build && node scripts/package.mjs dmg",
+    "package:mac:release": "npm run build && node scripts/package.mjs release",
     "test:companion": "npm run build && node scripts/companion-smoke.mjs --strict",
     "test:package": "node scripts/desktop.mjs --packaged"
   },
@@ -36,7 +38,7 @@
     "mac": {
       "category": "public.app-category.lifestyle",
       "icon": "assets/icon.png",
-      "identity": null,
+      "hardenedRuntime": true,
       "extendInfo": {
         "NSMicrophoneUsageDescription": "开启麦克风后，用声音和 AWY 聊天，随时可以插话打断。"
       }

@@ -17,7 +17,7 @@ import { destination, mask } from './settings'
 import { services, type ChatInput } from './shared'
 import { updateSettings } from './settings'
 import { Runtime } from './runtime'
-import { Perception, listSources } from './perception'
+import { Perception, listSources, ScreenError } from './perception'
 import { localVoiceReady, transcribe } from './voice/main'
 
 let win: BrowserWindow
@@ -321,8 +321,9 @@ function schedule(delay = 0) {
 }
 function sampleFailure(error: unknown, fresh = false) {
   const message = error instanceof Error ? error.message : '暂时无法读取画面。'
-  if (/共享画面|录屏|权限/.test(message)) {
+  if (error instanceof ScreenError) {
     source = undefined
+    provider.drop()
     runtime.clearScene(fresh)
   }
   notify(message)
@@ -705,10 +706,18 @@ async function boot() {
   })
   ipcMain.handle('action', (_, command: Action) => handle(command))
   ipcMain.handle('sources', async () => {
+    choices = []
     requireConnection(config)
-    const sources = (await listSources()).filter((s) => s.id !== win.getMediaSourceId())
-    choices = sources.map(({ id, name }) => ({ id, name }))
-    return sources
+    try {
+      const sources = (await listSources()).filter((s) => s.id !== win.getMediaSourceId())
+      choices = sources.map(({ id, name }) => ({ id, name }))
+      return sources
+    } catch (error) {
+      // Return only AWY's own guidance. Never forward native errors or window titles.
+      return error instanceof ScreenError
+        ? { message: error.message, canOpenSettings: error.canOpenSettings }
+        : { message: '无法生成窗口预览，请刷新后重试。', canOpenSettings: false }
+    }
   })
   ipcMain.handle('memories', () => runtime.memories())
   powerMonitor.on('lock-screen', () => handle({ type: 'pause' }))

@@ -261,7 +261,7 @@ export async function codexText(prompt: string, signal: AbortSignal, imageDataUr
         }
       })
       send(1, 'initialize', {
-        clientInfo: { name: 'awy', version: '0.3.0' },
+        clientInfo: { name: 'awy', version: '0.3.1' },
         capabilities: { experimentalApi: true },
       })
     })

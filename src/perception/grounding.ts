@@ -66,6 +66,23 @@ export function instantReply(input: ChatInput) {
   )
     return
   const game = /游戏|排位|竞技|比赛|对局|结算|战绩|game|match|victory|defeat/i.test(s.app + s.summary + label)
+  // Game titles can be proper names. Accept only an explicit verdict and
+  // structured score. Only attribute a score to our side when it is labelled.
+  const score =
+    /^(?:我方)?(胜利|获胜|战败|败北|失败|落败)[，,。 ]*(?:最终)?(比分(?:为|是)?|我方)\s*(\d{1,3})\s*(?:比|:|：|-)\s*(\d{1,3})\s*(?:对手|对方)?[。！!]?$/.exec(
+      s.summary.trim(),
+    )
+  if (score) {
+    const [, verdict, side, left, right] = score
+    const won = /胜利|获胜/.test(verdict)
+    const margin = Number(left) - Number(right)
+    if (!margin || (side === '我方' && Math.sign(margin) !== (won ? 1 : -1))) return
+    if (!/^(?:游戏|比赛|对局|本局)?(?:结算|结束)$/.test(label) && label !== verdict) return
+    const outcome = won ? '赢了' : '输了'
+    return side === '我方'
+      ? '看到了，' + left + ' 比 ' + right + '，这局' + outcome + '。'
+      : '看到了，这局' + outcome + '。'
+  }
   if (!game) return
   const result = label
     .replace(/(?:^|[，,、·。\s])(?:最终)?(?:比分|战绩)?(?:为|是)?\s*\d{1,3}\s*(?:比|:|：|-)\s*\d{1,3}/g, '')

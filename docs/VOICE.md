@@ -32,6 +32,8 @@ bash scripts/voice-setup.sh
 - Windows 使用 `%APPDATA%\AWY\models\`。将 `whisper-cli.exe` 及依赖加入 PATH，可在 Git Bash 中执行脚本，也可手动下载权重。Windows 路径尚待实机验证。
 - 也可在启动进程前设置 `AWY_WHISPER_CLI`、`AWY_WHISPER_MODEL` 和 `AWY_WHISPER_VAD`，分别指向可执行文件、多语言权重和 Silero 权重的绝对路径。不要选择以 `.en` 命名的纯英语模型。
 
+macOS 安装脚本会用一秒静音预热 Whisper，不打开麦克风。Metal 首次编译可能超过一分钟。若安装或系统更新后出现本机转写超时，可以重新运行 `bash scripts/voice-setup.sh`，等它完成再试。已校验通过的权重会继续使用。
+
 ## 数据路径和局限
 
 [AudioWorklet](https://developer.mozilla.org/en-US/docs/Web/API/AudioWorkletNode) 把麦克风输入切成 20 ms 帧。阿雾说话时，游戏提示音、敲键和麦克风爆音都可能比人声响。短暂响声应尽量让它继续说，玩家真开口时应立即让出话头。

@@ -17,11 +17,15 @@
 
 ![AWY home screen with controls for window sharing, microphone and conversation frequency](docs/home.png)
 
-**v0.3.0 is a source preview tested on Apple Silicon Macs.** The interface, voice commands and default conversation style are in Chinese. Windows support is unverified.
+**[Download AWY v0.3.1 for Apple Silicon](https://github.com/study8677/always-with-you/releases/download/v0.3.1/AWY-0.3.1-arm64-preview.dmg)** · [SHA-256](https://github.com/study8677/always-with-you/releases/download/v0.3.1/AWY-0.3.1-arm64-preview.dmg.sha256) · [Mac setup (Chinese)](docs/MAC.md)
+
+macOS 13 or later is required. Open the DMG, drag AWY into Applications and configure a model. This preview uses an ad hoc signature and has not been notarized by Apple. macOS may block the first launch or ask for screen access again after updates.
+
+The interface, voice commands and default conversation style are in Chinese. Windows support is unverified.
 
 ## Quick start
 
-Install Git, Node.js 22.16 or later, and npm. API mode requires no local model downloads.
+To run from source, install Git, Node.js 22.16 or later, and npm. API mode requires no local model downloads.
 
 ```sh
 git clone https://github.com/study8677/always-with-you.git
@@ -94,7 +98,7 @@ npm run test:api
 npm run test:live
 ```
 
-Run `npm run package` to build for the current platform and `npm run test:package` to exercise the result. On Apple Silicon, the output is `release/mac-arm64/AWY.app`. It is ad hoc signed for local testing and has not been notarized.
+Run `npm run package` to build for the current platform and `npm run test:package` to exercise the result. On Apple Silicon, the output is `release/mac-arm64/AWY.app`. Use `npm run package:mac` for the preview DMG. See [signing and notarization](docs/MAC.md) for distribution builds.
 
 Version 0.3 passed 79 automated tests. HTTP and realtime protocol tests use local fixtures. Separate synthetic scenarios exercise actual Codex and local models. Paid API performance, human gameplay, acoustic interruption latency and eight-hour sessions remain unverified.
 

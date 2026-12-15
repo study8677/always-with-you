@@ -3,6 +3,10 @@ export interface Source {
   name: string
   thumbnail?: string
 }
+export interface SourceIssue {
+  message: string
+  canOpenSettings: boolean
+}
 export interface ModelConfig {
   provider?: 'api' | 'codex'
   baseUrl: string
@@ -162,7 +166,7 @@ export type Action =
 export interface Bridge {
   platform: string
   action: (command: Action) => Promise<void>
-  sources: () => Promise<Source[]>
+  sources: () => Promise<Source[] | SourceIssue>
   memories: () => Promise<Memory[]>
   listen: (fn: (push: Push) => void) => () => void
 }

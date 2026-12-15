@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { groundedReply } from '../src/perception/grounding'
+import { groundedReply, instantReply } from '../src/perception/grounding'
 import { defaults, type ChatInput } from '../src/shared'
 import { updateSettings } from '../src/settings'
 const ask: ChatInput = {
@@ -41,4 +41,18 @@ test('settings never send a saved key to a changed host and validate sampling an
   assert.equal(updateSettings(user, { apiKey: '' }).apiKey, '')
   assert.throws(() => updateSettings(user, { baseUrl: 'http://api.example.com/v1' }))
   assert.throws(() => updateSettings(user, { sampleSeconds: 0 }))
+})
+
+test('named games need an explicit outcome and consistent score before answering from a result screen', () => {
+  const answer = (summary: string, event = '游戏结算') =>
+    instantReply({ ...ask, text: '刚才那局赢了吗？', scene: { ...ask.scene!, app: '夜场', summary, event } })
+  assert.match(answer('获胜，我方12比9对方')!, /12 比 9.*赢了/)
+  assert.match(answer('失败，比分是11:8', '失败')!, /输了/)
+  assert.doesNotMatch(answer('失败，比分是11:8', '失败')!, /11/)
+  assert.match(answer('败北，我方3 : 5对手', '败北')!, /输了/)
+  assert.equal(answer('我方12比9对方'), undefined)
+  assert.equal(answer('胜利，我方4:6对手', '胜利'), undefined)
+  assert.equal(answer('失败，我方6:6对手'), undefined)
+  assert.equal(answer('预测胜利，我方8:3对手'), undefined)
+  assert.equal(answer('获胜，我方8:3对手', '对手获胜'), undefined)
 })
