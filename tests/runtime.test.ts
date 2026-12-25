@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import type { ChatInput, Prefs, Scene } from '../src/shared'
 import { Runtime, type RuntimeHooks } from '../src/runtime'
@@ -334,6 +335,56 @@ test('只提取有限的用户自述，拒绝敏感项、问句和明确不授�
     ['以后叫我小雪', '我现在不喜欢下雨了'],
   )
   assert.deepEqual(store.recall('', '游戏', 200), ['用户的称呼是「小雪」'])
+})
+
+test('语言名的 ++ 和 # 是偏好的一部分，单独更正不会覆盖其他语言', (t) => {
+  const store = new MemoryStore(':memory:')
+  t.after(() => store.close())
+  for (const [i, line] of ['我喜欢C', '我喜欢C++', '我不喜欢C#'].entries())
+    assert.equal(store.remember(line, i + 1), true)
+  const before = store.list()
+  assert.equal(new Set(before.map((m) => m.id)).size, 3)
+
+  assert.equal(store.remember('我现在不喜欢Ｃ＋＋了！', 4), true)
+  assert.deepEqual(store.list(), [{ ...before[1], text: '我现在不喜欢C++了', at: 4 }, before[0], before[2]])
+})
+
+test('旧版保存的 C++ 偏好在写入 C 时仍保留原来的记录', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'awy-test-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, 'test.sqlite')
+  const store = new MemoryStore(file)
+  t.after(() => store.close())
+  const db = new DatabaseSync(file)
+  try {
+    db.prepare('INSERT INTO memories (fingerprint, text, kind, at) VALUES (?, ?, ?, ?)').run(
+      'pref:c',
+      '我喜欢C++',
+      '偏好',
+      1,
+    )
+  } finally {
+    db.close()
+  }
+  const [original] = store.list()
+  store.remember('我喜欢C', 2)
+  assert.deepEqual(store.list()[1], original)
+  store.remember('我不喜欢C++', 3)
+  assert.equal(store.list().length, 2)
+  assert.equal(store.list()[0].id, original.id)
+})
+
+test('偏好仍然忽略普通标点、大小写和空格', (t) => {
+  const store = new MemoryStore(':memory:')
+  t.after(() => store.close())
+  store.remember('我喜欢「F#」', 1)
+  store.remember('我喜欢 f#。', 2)
+  store.remember('我喜欢下雨', 3)
+  store.remember('我现在不喜欢「下 雨」了', 4)
+  assert.deepEqual(
+    store.list().map((m) => m.text),
+    ['我现在不喜欢「下 雨」了', '我喜欢 f#'],
+  )
 })
 
 test('结束共享即清除画面并中止旧轮，不影响麦克风和下一次无屏幕对话', async (t) => {

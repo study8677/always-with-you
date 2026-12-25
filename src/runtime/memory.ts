@@ -6,6 +6,13 @@ const compact = (s: string) =>
     .normalize('NFKC')
     .toLowerCase()
     .replace(/[\s\p{P}\p{S}]/gu, '')
+// The subject is already NFKC-normalized. Keep suffixes in names like C++ and F#
+// without changing how we strip punctuation from notes, queries and nicknames.
+const preferenceKey = (subject: string) =>
+  subject
+    .toLowerCase()
+    .replace(/([a-z0-9](?:\+\+|#))|[\s\p{P}\p{S}]/gu, '$1')
+    .replace(/了$/, '')
 const sensitive =
   /密码|验证码|密钥|令牌|身份证|银行卡|手机号|邮箱|passw(or)?d|api[ _-]?key|token|secret|https?:\/\/|@|[0-9]{7}|(?:sk-|ghp_|Bearer\s+)\w+/i
 const nickname =
@@ -42,7 +49,7 @@ function extract(raw: string) {
     /^我(?:平时|一直|其实|现在|最|比较|很|特别|已经)?(?:喜[欢愛爱]|爱|偏爱|讨厌|不喜欢|不爱|不再喜欢|常玩|习惯|不习惯)(.+)$/.exec(
       text,
     )
-  if (pref) return { text, kind: '偏好', key: 'pref:' + compact(pref[1]).replace(/了$/, '') }
+  if (pref) return { text, kind: '偏好', key: 'pref:' + preferenceKey(pref[1]) }
   if (explicit || /^我希望你/.test(text)) return { text, kind: '约定', key: 'note:' + key }
   if (
     /^(?:(?:今天|昨天|刚刚|上周|最近|这周|这次|这局|今晚|我|我们|总算|终于|第一次|已经|刚|又)){1,4}(?:赢了|输了|连赢|连输|拿到|通关|打通|跑通|上线|发布|完成|做完|考过|通过了|学会|开始学|在做|在开发)/.test(
@@ -90,6 +97,19 @@ export class MemoryStore {
     const entry = extract(raw)
     if (!entry) return false
     const { previous, saved, pruned } = this.atomic(() => {
+      // Older versions saved C, C++ and C# under the same key. Move the
+      // surviving row before an upsert can overwrite it or create a duplicate.
+      if (entry.kind === '偏好') {
+        const oldKey = entry.key.replace(/[+#]/g, '')
+        const old = this.db.prepare('SELECT text FROM memories WHERE fingerprint=?').get(oldKey)
+        if (old) {
+          const key = extract(String(old.text))?.key
+          if (key && key !== oldKey && key.replace(/[+#]/g, '') === oldKey)
+            this.db
+              .prepare('UPDATE OR IGNORE memories SET fingerprint=? WHERE fingerprint=?')
+              .run(key, oldKey)
+        }
+      }
       const previous = this.db.prepare('SELECT * FROM memories WHERE fingerprint=?').get(entry.key)
       const saved = this.db
         .prepare(
