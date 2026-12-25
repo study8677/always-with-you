@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import type { ChatInput, Prefs, Scene } from '../src/shared'
 import { Runtime, type RuntimeHooks } from '../src/runtime'
+import { sessionControl } from '../src/runtime/controls'
 import { MemoryStore } from '../src/runtime/memory'
 import { eventTTL } from '../src/runtime/policy'
 
@@ -699,6 +700,18 @@ test('撤回不会抹掉中间的主动评论，旧流取消后不能带回被�
   await new Promise((resolve) => setImmediate(resolve))
   assert.deepEqual(runtime.memories(), [])
   assert.doesNotMatch(JSON.stringify(runtime.snapshot()), /赏月|迟到/)
+})
+
+test('称呼中有空格时也能识别直接指令，转述、提问和叫错名字不生效', () => {
+  for (const name of ['Blue Sky', '小 雨', '小雨']) {
+    assert.deepEqual(sessionControl(`${name}，安静一会儿`, name), { kind: 'quiet', minutes: 10 })
+    assert.deepEqual(sessionControl(`${name}, 可以主动聊了！`, name), { kind: 'resume' })
+    assert.deepEqual(sessionControl(`${name}，别记这条`, name), { kind: 'undo' })
+    assert.equal(sessionControl('小鹿，安静一会儿', name), undefined)
+    assert.equal(sessionControl(`${name}，“别记这条”`, name), undefined)
+    assert.equal(sessionControl(`${name}，可以主动聊了？`, name), undefined)
+  }
+  assert.deepEqual(sessionControl('BlueSky，先别主动说话。', 'Blue Sky'), { kind: 'quiet' })
 })
 
 test('繁体转写兼容，称呼前缀只接受当前伙伴名字', async (t) => {

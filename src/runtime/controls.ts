@@ -2,13 +2,14 @@
 // questions and negations intact so discussing a command never executes it.
 export type Control = { kind: 'quiet'; minutes?: number } | { kind: 'resume' } | { kind: 'undo' }
 
+function compact(text: string): string {
+  return text.normalize('NFKC').replace(/\s/g, '')
+}
+
 export function sessionControl(raw: string, name: string): Control | undefined {
   if (raw.length > 60) return
-  let words = raw
-    .normalize('NFKC')
-    .replace(/\s/g, '')
-    .replace(/[。.!]+$/, '')
-  const address = name.normalize('NFKC').trim()
+  let words = compact(raw).replace(/[。.!]+$/, '')
+  const address = compact(name)
   if (address && words.startsWith(address + ',')) words = words.slice(address.length + 1)
   // Both local transcription variants occur for colloquial Mandarin.
   const simplified: Record<string, string> = {
