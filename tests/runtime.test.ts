@@ -336,6 +336,42 @@ test('只提取有限的用户自述，拒绝敏感项、问句和明确不授�
   assert.deepEqual(store.recall('', '游戏', 200), ['用户的称呼是「小雪」'])
 })
 
+test('偏好中的哪吒是人名，更正时沿用原记录，观看和游玩偏好各自保留', (t) => {
+  const store = new MemoryStore(':memory:')
+  t.after(() => store.close())
+  assert.equal(store.remember('我喜欢哪吒', 10), true)
+  const original = store.list()[0]
+  assert.equal(store.remember('我喜欢看哪吒', 20), true)
+  assert.equal(store.remember('我最喜欢玩哪吒！', 25), true)
+  assert.equal(store.remember('我现在不喜欢哪吒了', 30), true)
+  const memories = store.list()
+  assert.deepEqual(memories[0], { id: original.id, kind: '偏好', text: '我现在不喜欢哪吒了', at: 30 })
+  assert.deepEqual(
+    memories.slice(1).map((m) => m.text),
+    ['我最喜欢玩哪吒', '我喜欢看哪吒'],
+  )
+})
+
+test('含哪的问句、敏感内容和拒绝保存的偏好不写入记忆', (t) => {
+  const store = new MemoryStore(':memory:')
+  t.after(() => store.close())
+  for (const line of [
+    '我喜欢哪个英雄',
+    '我喜欢玩什么',
+    '我喜欢哪吒吗',
+    '我喜欢哪吒还是悟空',
+    '我喜欢悟空还是哪吒',
+    '我喜欢哪吒的哪个版本',
+    '我喜欢看哪吒？',
+    '我喜欢哪吒，别保存',
+    '我喜欢哪吒的密码',
+    '请记住我的密码是我喜欢哪吒',
+  ]) {
+    assert.equal(store.remember(line, 10), false, line)
+  }
+  assert.deepEqual(store.list(), [])
+})
+
 test('结束共享即清除画面并中止旧轮，不影响麦克风和下一次无屏幕对话', async (t) => {
   let signal: AbortSignal | undefined
   const { runtime, frame, at, audio } = fixture({
