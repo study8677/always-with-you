@@ -26,9 +26,7 @@ function extract(raw: string) {
     value.length > 120 ||
     sensitive.test(value) ||
     asksName.test(compact(value)) ||
-    /喜欢.{0,6}(?:什么|哪)|不要记|别记|不用记|不要保存|别保存|不用保存|不必记|不许记|[?？]|[吗嘛呢]$/.test(
-      value,
-    )
+    /不要记|别记|不用记|不要保存|别保存|不用保存|不必记|不许记|[?？]|[吗嘛呢]$/.test(value)
   )
     return
 
@@ -37,11 +35,14 @@ function extract(raw: string) {
   const key = compact(text)
   if (key.length < 2) return
 
-  if (nickname.test(text) && !/什么|怎么|谁|哪位/.test(text)) return { text, kind: '约定', key: 'nickname' }
   const pref =
     /^我(?:平时|一直|其实|现在|最|比较|很|特别|已经)?(?:喜[欢愛爱]|爱|偏爱|讨厌|不喜欢|不爱|不再喜欢|常玩|习惯|不习惯)(.+)$/.exec(
       text,
     )
+  // Only exempt a complete preference object. A choice like “哪吒还是悟空” is still a question.
+  if (/喜欢.{0,6}(?:什么|哪)/.test(text) && !(pref && /^[看玩]?哪吒了?$/.test(pref[1]))) return
+
+  if (nickname.test(text) && !/什么|怎么|谁|哪位/.test(text)) return { text, kind: '约定', key: 'nickname' }
   if (pref) return { text, kind: '偏好', key: 'pref:' + compact(pref[1]).replace(/了$/, '') }
   if (explicit || /^我希望你/.test(text)) return { text, kind: '约定', key: 'note:' + key }
   if (
