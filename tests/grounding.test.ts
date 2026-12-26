@@ -30,9 +30,22 @@ test('direct answers cite the detected event when a model merely reacts or contr
 })
 test('only one clear preference may ground an explicit recall question', () => {
   const input = { ...ask, text: '还记得我喜欢玩什么位置吗？', memories: ['我喜欢玩辅助'] }
+  assert.match(instantReply(input)!, /你喜欢玩辅助/)
+  assert.equal(instantReply({ ...input, action: 'COMMENT' }), undefined)
   assert.match(groundedReply(input, '上单')!, /你喜欢玩辅助/)
   assert.equal(groundedReply({ ...input, memories: ['我喜欢玩射手', '我喜欢玩辅助'] }, '上单'), undefined)
   assert.equal(groundedReply({ ...input, memories: [] }, '辅助'), undefined)
+})
+test('a shared preference prefix alone cannot answer a topic-specific question', () => {
+  const input = { ...ask, text: '你还记得我喜欢哪部电影吗？', memories: ['我喜欢吃面'] }
+  assert.equal(instantReply(input), undefined)
+  assert.equal(groundedReply(input, '吃面'), undefined)
+  assert.match(instantReply({ ...input, memories: ['我喜欢电影《流浪地球》'] })!, /流浪地球/)
+})
+test('a matching action does not establish a specific gaming role', () => {
+  const input = { ...ask, text: '还记得我喜欢玩什么位置吗？', memories: ['我喜欢玩象棋'] }
+  assert.equal(instantReply(input), undefined)
+  assert.equal(groundedReply(input, '象棋'), undefined)
 })
 test('settings never send a saved key to a changed host and validate sampling and address', () => {
   const user = { ...defaults, apiKey: 'test-only' }

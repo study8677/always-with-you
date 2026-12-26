@@ -24,13 +24,22 @@ export function groundedReply(input: ChatInput, candidate: string): string | und
   }
   if (recall) {
     const question =
-      /我((?:最|平时|比较)?(?:喜欢|不喜欢|讨厌|爱|偏爱|常玩|习惯)[^，。！？?]{0,6}?)(?:什么|哪)/.exec(text)
+      /我((?:最|平时|比较)?(?:喜欢|不喜欢|讨厌|爱|偏爱|常玩|习惯)[^，。！？?]{0,6}?)(?:什么|哪[个种部本首款]?)/.exec(
+        text,
+      )
     if (!question) return
     const matches = memories.filter((m) => m.startsWith('我' + question[1]) && m.length < 45)
     if (matches.length !== 1) return
     const fact = matches[0].replace(/[。！!]+$/, '')
     const object = fact.slice(question[1].length + 1)
     if (!object || /什么|哪个|哪种/.test(object)) return
+    // A generic preference prefix does not establish the topic after the question word.
+    const topic = text.slice(question.index + question[0].length).replace(/[吗呢呀啊吧？?。！!\s]+$/, '')
+    const role =
+      topic === '位置' &&
+      /玩$/.test(question[1]) &&
+      /^(辅助|射手|打野|上单|中单|下路|上路|中路)$/.test(object)
+    if (topic && !object.includes(topic) && !role) return
     return '记得呀，你说过你' + fact.slice(1) + '。'
   }
 }
