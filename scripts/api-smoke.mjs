@@ -90,7 +90,15 @@ async function exercise() {
       '--autoplay-policy=no-user-gesture-required',
       '.',
     ],
-    env: { HOME: dir, USERPROFILE: dir, TMPDIR: dir, PATH: process.env.PATH, LANG: 'en_US.UTF-8' },
+    env: {
+      DISPLAY: process.env.DISPLAY,
+      XAUTHORITY: process.env.XAUTHORITY,
+      HOME: dir,
+      USERPROFILE: dir,
+      TMPDIR: dir,
+      PATH: process.env.PATH,
+      LANG: 'en_US.UTF-8',
+    },
   })
   assert.equal(realpathSync(await app.evaluate(({ app }) => app.getPath('userData'))), dir)
   const page = await app.firstWindow()
@@ -113,8 +121,8 @@ async function exercise() {
       globalThis.grabs++
       return [{ id: 'window:996622:0', name: 'Synthetic window', thumbnail }]
     }
-    const status = systemPreferences.getMediaAccessStatus.bind(systemPreferences)
-    systemPreferences.getMediaAccessStatus = (type) => (type === 'screen' ? 'granted' : status(type))
+    const status = systemPreferences.getMediaAccessStatus?.bind(systemPreferences)
+    systemPreferences.getMediaAccessStatus = (type) => (type === 'screen' ? 'granted' : status?.(type))
   }, origin)
   await page.waitForFunction(() => !!window.awy)
   const action = (command) => page.evaluate((a) => window.awy.action(a), command)

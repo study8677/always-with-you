@@ -28,6 +28,8 @@ macOS 会核对应用的代码身份。临时签名跟具体构建绑定，更�
 | 可下载预览 | `npm run package:mac` | 当前架构的应用、`release/AWY-<版本>-<架构>-preview.dmg` 和对应的 SHA-256 文件 |
 | 正式分发 | `npm run package:mac:release` | 使用 Developer ID 签名，向 Apple 提交 App 和 DMG 公证并附加票据，验证后生成校验和 |
 
+构建时由 electron-builder 在签名前设置 Electron Fuses。打包应用只加载 ASAR，开启 Cookie 加密和内嵌 ASAR 完整性校验，禁用 Node 启动、Node 环境选项与 Node 调试参数。构建完成及打包验收前都回读二进制开关。
+
 本机反复开发时，使用 `security find-identity -v -p codesigning` 查看本机有效证书。将选定的签名证书的 40 位指纹固定为环境变量 `AWY_MAC_IDENTITY`，之后在同一环境构建。不要提交证书、私钥或凭据。没有配置身份时，本机与预览命令使用 ad hoc 签名。指定的证书不可用时构建会报错，不会静默降级。
 
 正式分发需要有效的 Developer ID Application 签名身份，以及通过 Apple 的 `notarytool` 预置的钥匙串凭据配置名 `APPLE_KEYCHAIN_PROFILE`。详见 [Apple 公证流程](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)。发布前确认完整构建成功，并运行 `npm run test:package`。在另一台 Mac 做首次安装和覆盖升级测试，分别验证麦克风和单窗口采集，记录升级前后的授权状态。脚本的签名校验不能代替这两项实测。

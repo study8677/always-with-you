@@ -1,3 +1,4 @@
+import { electronFuses, verifyFuses } from './fuses.mjs'
 import { execFileSync } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
@@ -50,9 +51,10 @@ function macConfig() {
 const artifacts = await build({
   targets: Platform.current().createTarget(dmg ? 'dmg' : 'dir'),
   publish: 'never',
-  config: isMac ? macConfig() : {},
+  config: { ...(isMac ? macConfig() : {}), electronFuses },
 })
 
+await verifyFuses()
 if (isMac) {
   const app = join('release', process.arch === 'arm64' ? 'mac-arm64' : 'mac', 'AWY.app')
   const run = (cmd, ...args) => execFileSync(cmd, args, { stdio: 'inherit' })

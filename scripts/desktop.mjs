@@ -6,16 +6,9 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import assert from 'node:assert/strict'
 
+import { launchPackaged } from './packaged.mjs'
+
 const packaged = process.argv.includes('--packaged')
-const executablePath =
-  process.platform === 'darwin'
-    ? join(
-        process.cwd(),
-        'release',
-        process.arch === 'arm64' ? 'mac-arm64' : 'mac',
-        'AWY.app/Contents/MacOS/AWY',
-      )
-    : join(process.cwd(), 'release/win-unpacked/AWY.exe')
 const dir = realpathSync(mkdtempSync(join(tmpdir(), 'awy-ui-')))
 const out = 'output/playwright/'
 mkdirSync(out, { recursive: true })
@@ -28,17 +21,17 @@ const snap = async (name) => {
 const click = (name, role = 'button') => w.getByRole(role, { name, exact: true }).click({ timeout: 4000 })
 const close = () => click('关闭')
 async function launch() {
-  app = await electron.launch({
-    ...(packaged ? { executablePath } : {}),
-    args: ['--user-data-dir=' + dir, '--use-fake-device-for-media-stream', ...(packaged ? [] : ['.'])],
-  })
+  const flags = ['--use-fake-device-for-media-stream']
+  app = packaged
+    ? await launchPackaged(dir, flags)
+    : await electron.launch({ args: ['--user-data-dir=' + dir, ...flags, '.'] })
   app.process().stderr.on('data', (b) => {
     if (/exception|uncaught/i.test(b.toString())) console.error(b.toString())
   })
   w = await app.firstWindow({ timeout: 12000 })
   w.on('pageerror', (e) => errors.push(e.message))
   w.setDefaultTimeout(6000)
-  assert.equal(await app.evaluate(({ app }) => app.getPath('userData')), dir)
+  if (!packaged) assert.equal(await app.evaluate(({ app }) => app.getPath('userData')), dir)
   await w.getByText('开始陪伴').waitFor()
 }
 try {
@@ -50,6 +43,16 @@ try {
   await key.waitFor()
   assert.equal(await key.getAttribute('type'), 'password')
   await snap('api')
+  if (process.platform === 'linux') assert(await w.getByLabel('当前平台仅支持本次使用密钥').isDisabled())
+  await key.fill('fixture-ephemeral-only')
+  await click('对话与视觉')
+  await w.getByLabel('视觉使用独立地址和密钥').check()
+  await w.getByLabel('视觉密钥').fill('fixture-vision-only')
+  await click('保存连接')
+  await w.getByText('请填写视觉的独立地址和密钥，或取消独立配置。').waitFor()
+  await w.getByLabel('视觉使用独立地址和密钥').uncheck()
+  await click('基本连接')
+  await key.fill('')
   await click('语音方式')
   await w.getByLabel('语音输入与回应').selectOption('native')
   await w.getByLabel('实时语音模型').waitFor()
@@ -113,8 +116,16 @@ try {
   await snap('paused')
   await click('继续陪伴')
   await click('收起到托盘')
-  assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isVisible()), false)
-  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].show())
+  if (packaged) {
+    await w.waitForFunction(() => !document.hasFocus())
+    await app.show()
+  } else {
+    assert.equal(
+      await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isVisible()),
+      false,
+    )
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].show())
+  }
   await click('结束陪伴')
   await app.close()
   assert.equal(readFileSync(join(dir, 'events.log'), 'utf8').includes('小橘'), false)
@@ -128,9 +139,11 @@ try {
   await click('确认忘记')
   await w.getByText('还没有记下什么').waitFor()
   await close()
-  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(740, 570))
+  if (packaged) await w.setViewportSize({ width: 740, height: 570 })
+  else await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(740, 570))
   await snap('narrow')
-  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1220, 680))
+  if (packaged) await w.setViewportSize({ width: 1220, height: 680 })
+  else await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1220, 680))
   await snap('wide')
   assert.deepEqual(errors, [])
   console.log('Desktop controls, private storage, restart & deletion OK')

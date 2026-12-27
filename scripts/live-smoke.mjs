@@ -1,4 +1,5 @@
 // Real Electron audio/IPC, synthetic mic and local authenticated WebSocket / HTTP servers.
+import { launchPackaged } from './packaged.mjs'
 import { _electron } from 'playwright'
 import { WebSocketServer } from 'ws'
 import assert from 'node:assert/strict'
@@ -12,15 +13,6 @@ const dir = realpathSync(mkdtempSync(join(tmpdir(), 'awy-live-ui-')))
 const total = Number(process.argv.slice(2).find((arg) => /^\d+$/.test(arg)) ?? 2)
 assert(total >= 1 && total <= 100)
 const packaged = process.argv.includes('--packaged')
-const executablePath =
-  process.platform === 'darwin'
-    ? join(
-        process.cwd(),
-        'release',
-        process.arch === 'arm64' ? 'mac-arm64' : 'mac',
-        'AWY.app/Contents/MacOS/AWY',
-      )
-    : join(process.cwd(), 'release/win-unpacked/AWY.exe')
 const stat = { chat: 0, tts: 0, audio: 0, replies: 0, stream: 0, native: 0 }
 let failure, app
 const verify = (value, msg) => {
@@ -106,16 +98,11 @@ try {
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   const origin = 'http://127.0.0.1:' + server.address().port
-  app = await _electron.launch({
-    ...(packaged ? { executablePath } : {}),
-    args: [
-      '--user-data-dir=' + dir,
-      '--use-fake-device-for-media-stream',
-      '--autoplay-policy=no-user-gesture-required',
-      ...(packaged ? [] : ['.']),
-    ],
-  })
-  assert.equal(realpathSync(await app.evaluate(({ app }) => app.getPath('userData'))), dir)
+  const flags = ['--use-fake-device-for-media-stream', '--autoplay-policy=no-user-gesture-required']
+  app = packaged
+    ? await launchPackaged(dir, flags)
+    : await _electron.launch({ args: ['--user-data-dir=' + dir, ...flags, '.'] })
+  if (!packaged) assert.equal(realpathSync(await app.evaluate(({ app }) => app.getPath('userData'))), dir)
   const page = await app.firstWindow()
   page.setDefaultTimeout(6000)
   await page.getByText('配置 API Key').waitFor()

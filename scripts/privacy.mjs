@@ -20,11 +20,11 @@ try {
   )
   await app.evaluate(({ desktopCapturer, nativeImage, systemPreferences }) => {
     const img = nativeImage.createFromBuffer(Buffer.alloc(100 * 100 * 4, 255), { width: 100, height: 100 })
-    const status = systemPreferences.getMediaAccessStatus.bind(systemPreferences)
+    const status = systemPreferences.getMediaAccessStatus?.bind(systemPreferences)
     globalThis.screenStatus = process.platform === 'darwin' ? 'denied' : 'granted'
     globalThis.failPicker = true
     systemPreferences.getMediaAccessStatus = (type) =>
-      type === 'screen' ? globalThis.screenStatus : status(type)
+      type === 'screen' ? globalThis.screenStatus : status?.(type)
     globalThis.grabs = 0
     desktopCapturer.getSources = async (options) => {
       if (globalThis.failPicker) throw Error('private fixture detail')
@@ -88,6 +88,19 @@ try {
   await click('开始陪伴')
   await w.getByText('正在聆听').waitFor()
   await w.getByText('安静阅读').waitFor()
+  for (const constraints of [{ video: true }, { audio: true, video: true }, { audio: false, video: false }]) {
+    assert(
+      await w.evaluate(async (constraints) => {
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia(constraints)
+          stream.getTracks().forEach((t) => t.stop())
+          return false
+        } catch {
+          return true
+        }
+      }, constraints),
+    )
+  }
   await click('麦克风', 'switch')
   await w.waitForFunction(() => window.currentTrack.readyState === 'ended')
   await click('记忆')

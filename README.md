@@ -70,6 +70,8 @@ npm start
 
 ## 语音与模型
 
+在 Linux Wayland 上遇到反复弹出的共享选择器，或在 Windows 上遇到独占全屏、提权窗口无法读取时，请停止共享，改用普通窗口或只聊天。
+
 默认共用一个 API Key。可以在「对话与视觉」「语音方式」「朗读」里为视觉、转录、实时语音和语音合成单独配置服务地址与密钥。
 
 | 语音方式 | 工作方式 | 适合 |
@@ -98,7 +100,7 @@ npm start
 | 画面 | 选择器预览留在本机。开始共享后，选定来源的画面会按需发送给视觉服务。整屏共享可能包含通知和私聊，可随时停止共享。 |
 | 语音 | 开麦后，检测到的语音片段可能包含背景声，按设置发送至转录或实时服务。外部朗读服务接收待朗读文字。**关闭朗读不会关麦。** |
 | 对话与记忆 | 对话或实时服务接收相关场景摘要、近期对话及匹配的记忆。结束陪伴会清空本次对话和画面选择。长期记忆保存在本机，可逐条删除或停用。 |
-| 密钥 | 默认只在本次运行中使用。勾选「用系统加密记住密钥」后才保存密文。独立服务需填写自己的 Key。请勿把密钥贴进 Issue、截图或仓库。 |
+| 密钥 | 默认只在本次运行中使用。macOS 和 Windows 勾选「用系统加密记住密钥」后才保存密文。Linux 仅支持本次使用。独立服务需填写自己的 Key。请勿把密钥贴进 Issue、截图或仓库。 |
 
 AWY 不主动将原始截图、录音或完整对话写入文件。服务商可能按用量计费并保留已收到的数据，暂停无法撤回已发出的内容。
 
@@ -117,12 +119,17 @@ macOS 的默认数据目录是 `~/Library/Application Support/AWY/`，Windows �
 
 ```sh
 npm run check
+npm run format:check
 npm test
+npm run test:coverage
+npm run build
 npm run test:desktop
 npm run test:privacy
 npm run test:api
 npm run test:live
 ```
+
+`npm run test:coverage` 与 CI 使用同一条命令，行覆盖率门槛为 85%，无需设置 `NODE_OPTIONS`。
 
 `npm run package` 在当前平台构建应用，随后可执行 `npm run test:package`。Apple Silicon Mac 的产物是 `release/mac-arm64/AWY.app`，可用 `npm run package:mac` 生成磁盘映像。固定证书和正式公证流程见 [Mac 打包说明](docs/MAC.md)。
 

@@ -13,6 +13,8 @@
     "start": "npm run build && electron .",
     "build": "node scripts/build.mjs",
     "check": "tsc --noEmit",
+    "format:check": "prettier --check \"src/**/*.{ts,tsx,css,html}\" \"tests/**/*.ts\" \"scripts/**/*.{mjs,cjs}\" \"evaluations/**/*.ts\"",
+    "test:coverage": "tsx --test --experimental-test-coverage --test-coverage-lines=85 tests/*.test.ts",
     "test": "tsx --test tests/*.test.ts",
     "test:live": "npm run build && node scripts/live-smoke.mjs 20",
     "test:api": "npm run build && node scripts/api-smoke.mjs",
