@@ -1,5 +1,5 @@
 import { destinations } from '../settings'
-import { PcmPlayer } from '../voice/pcm'
+import { PcmPlayer, PlaybackGate } from '../voice/pcm'
 import { realtimePcm } from '../voice/vad'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -76,6 +76,7 @@ const frequencies = {
   lively: ['多聊一点', '有新鲜事时，更愿意主动聊', MessageCircle],
 } as const
 
+const gate = new PlaybackGate()
 let seq = 0
 let streamInput = false
 const pcm = new PcmPlayer((active, id) => void send({ type: 'playing', active, seq: id }))
@@ -92,9 +93,10 @@ const mic = new Microphone({
     if (streamInput) void send({ type: 'samples', bytes: realtimePcm(frame) })
   },
   onStart() {
+    const acknowledge = gate.interrupt()
     pcm.stop()
     audio.stop()
-    void send({ type: 'speech' })
+    void send({ type: 'speech' }).finally(acknowledge)
   },
   onEnd: (wav) => void send({ type: 'wav', wav }),
   onError: (text) => {
@@ -553,17 +555,21 @@ function App() {
         const cfg = message.data.settings
         streamInput = cfg.provider === 'api' && cfg.voiceMode !== 'file'
       } else if (message.kind === 'stop') {
+        gate.stopped(message.seq)
         audio.stop()
         pcm.stop()
-      } else if (message.kind === 'pcm') pcm.push(message.seq, message.chunk, message.done)
+      } else if (message.kind === 'error') warn(message.text)
+      else if (!gate.accepts(message.seq)) return
+      else if (message.kind === 'pcm') pcm.push(message.seq, message.chunk, message.done)
       else if (message.kind === 'say') {
         seq = message.seq
         audio.push(message.text, voice.current)
-      } else warn(message.text)
+      }
     })
     void send({ type: 'refresh' })
     return () => {
       off()
+      pcm.stop()
       audio.stop()
     }
   }, [])

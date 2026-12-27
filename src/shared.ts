@@ -8,6 +8,7 @@ export interface SourceIssue {
   canOpenSettings: boolean
 }
 export interface ModelConfig {
+  routes?: Routes
   provider?: 'api' | 'codex'
   baseUrl: string
   apiKey: string
@@ -136,7 +137,7 @@ export type Push =
   | { kind: 'view'; data: View }
   | { kind: 'error'; text: string }
   | { kind: 'say'; text: string; seq: number }
-  | { kind: 'stop' }
+  | { kind: 'stop'; seq: number }
   | { kind: 'pcm'; seq: number; chunk: Uint8Array; done: boolean }
 export type Action =
   | {

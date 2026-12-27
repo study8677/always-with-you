@@ -1,3 +1,5 @@
+import { services, type Settings, type ServiceKeys } from './shared'
+import { mask } from './settings'
 import type { SafeStorage } from 'electron'
 import { endpoint as validateEndpoint } from './perception/model'
 
@@ -37,7 +39,11 @@ export function credentialStore(platform: NodeJS.Platform, load: () => Promise<S
     }
   }
 
-  async function openKey(cipher: string, endpoint: string): Promise<string> {
+  async function openKey(
+    cipher: string,
+    endpoint: string,
+    rotate?: (cipher: string) => void,
+  ): Promise<string> {
     try {
       validateEndpoint(endpoint)
       if (!cipher.startsWith(prefix)) throw new Error()
@@ -45,12 +51,17 @@ export function credentialStore(platform: NodeJS.Platform, load: () => Promise<S
       const encrypted = Buffer.from(data, 'base64')
       if (!encrypted.length || encrypted.toString('base64') !== data) throw new Error()
       const provider = await storage()
-      let decoded = await provider.decryptStringAsync(encrypted)
-      if (decoded.shouldReEncrypt) decoded = await provider.decryptStringAsync(encrypted)
+      const decoded = await provider.decryptStringAsync(encrypted)
       const payload: unknown = JSON.parse(decoded.result)
       if (!Array.isArray(payload) || payload.length !== 3) throw new Error()
       const [tag, address, key] = payload
       if (tag !== purpose || address !== endpoint || !validKey(key)) throw new Error()
+      if (decoded.shouldReEncrypt) {
+        const fresh = await sealKey(key, endpoint)
+        const verified = await provider.decryptStringAsync(Buffer.from(fresh.slice(prefix.length), 'base64'))
+        if (verified.result !== decoded.result) throw Error()
+        rotate?.(fresh)
+      }
       return key
     } catch {
       throw new Error('无法为当前服务读取已保存的密钥。请检查服务地址和系统权限，或重新输入密钥。')
@@ -66,31 +77,59 @@ export const { sealKey, openKey } = credentialStore(process.platform, async () =
   return safeStorage
 })
 
-import { services, type Settings, type ServiceKeys } from './shared'
-import { mask } from './settings'
-
 // Each credential is sealed for exactly one endpoint, never inherited by a custom address.
-export async function serialize(c: Settings, remember: boolean) {
+export type SavedKeys = { encryptedKey?: string; encryptedRoutes?: ServiceKeys }
+export function hasSavedKeys(saved: SavedKeys) {
+  return !!saved.encryptedKey || services.some((k) => !!saved.encryptedRoutes?.[k])
+}
+export async function serialize(c: Settings, remember: boolean, seal = sealKey) {
   const { apiKey: _, ...publicFields } = mask(c)
   const encryptedRoutes: ServiceKeys = {}
   if (remember)
     for (const name of services) {
       const route = c.routes[name]
-      if (route?.apiKey) encryptedRoutes[name] = await sealKey(route.apiKey, route.baseUrl)
+      if (route?.apiKey) encryptedRoutes[name] = await seal(route.apiKey, route.baseUrl)
     }
   return {
     ...publicFields,
     encryptedRoutes,
-    encryptedKey: remember && c.apiKey ? await sealKey(c.apiKey, c.baseUrl) : '',
+    encryptedKey: remember && c.apiKey ? await seal(c.apiKey, c.baseUrl) : '',
   }
 }
-export async function unlock(c: Settings, saved: { encryptedKey?: string; encryptedRoutes?: ServiceKeys }) {
+// Preference-only saves retain the exact sealed bytes, including while locked.
+export async function savePreferences(c: Settings, saved: SavedKeys, saveKey?: boolean, replaced = false) {
+  if (saveKey === false || replaced || (!hasSavedKeys(saved) && saveKey))
+    return serialize(c, saveKey ?? hasSavedKeys(saved))
+  return {
+    ...(await serialize(c, false)),
+    encryptedKey: saved.encryptedKey ?? '',
+    encryptedRoutes: saved.encryptedRoutes ?? {},
+  }
+}
+export async function unlock(
+  c: Settings,
+  saved: SavedKeys,
+  commit?: (keys: SavedKeys) => void,
+  open = openKey,
+) {
   const clean = mask(c)
-  if (saved.encryptedKey) clean.apiKey = await openKey(saved.encryptedKey, clean.baseUrl)
+  const next = { encryptedKey: saved.encryptedKey, encryptedRoutes: { ...saved.encryptedRoutes } }
+  if (saved.encryptedKey)
+    clean.apiKey = await open(saved.encryptedKey, clean.baseUrl, (fresh) => {
+      next.encryptedKey = fresh
+    })
   for (const name of services) {
     const key = saved.encryptedRoutes?.[name]
     const route = clean.routes[name]
-    if (key && route) route.apiKey = await openKey(key, route.baseUrl)
+    if (key && route)
+      route.apiKey = await open(key, route.baseUrl, (fresh) => {
+        next.encryptedRoutes[name] = fresh
+      })
   }
+  if (
+    saved.encryptedKey !== next.encryptedKey ||
+    services.some((k) => saved.encryptedRoutes?.[k] !== next.encryptedRoutes[k])
+  )
+    commit?.(next)
   return clean
 }

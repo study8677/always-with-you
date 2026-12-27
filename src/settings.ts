@@ -1,12 +1,25 @@
 import { services, defaults, type Routes, type Service, type Settings } from './shared'
 import { endpoint } from './perception/model'
 
+export function plain(value: unknown): value is Record<string, unknown> {
+  return (
+    !!value &&
+    typeof value === 'object' &&
+    [Object.prototype, null].includes(Object.getPrototypeOf(value)) &&
+    !Object.hasOwn(value, '__proto__')
+  )
+}
+
 export function updateSettings(current: Settings, changes: Partial<Settings>): Settings {
+  if (!plain(changes) || Object.keys(changes).some((k) => !Object.hasOwn(defaults, k)))
+    throw Error('设置格式有误。')
   const next = { ...current }
   for (const name of Object.keys(defaults) as (keyof Settings)[]) {
     if (name === 'routes' || !Object.hasOwn(changes, name)) continue
     const v = changes[name]
     if (typeof v !== typeof defaults[name]) throw new Error('设置格式有误。')
+    if (typeof v === 'string' && v.length > (name === 'baseUrl' ? 500 : name === 'apiKey' ? 2048 : 120))
+      throw Error('设置内容过长。')
     Object.assign(next, { [name]: typeof v === 'string' ? v.trim() : v })
   }
   if (
@@ -18,11 +31,21 @@ export function updateSettings(current: Settings, changes: Partial<Settings>): S
     !(next.ttsSpeed >= 0.5 && next.ttsSpeed <= 2)
   )
     throw Error('请检查声音、语速和模型配置。')
-  if (changes.routes !== undefined) {
+  if (Object.hasOwn(changes, 'routes')) {
+    if (!plain(changes.routes) || Object.keys(changes.routes).some((k) => !services.includes(k as Service)))
+      throw Error('服务设置格式有误。')
     const routes: Routes = {}
     for (const service of services) {
       const route = changes.routes[service]
-      if (!route) continue
+      if (!Object.hasOwn(changes.routes, service)) continue
+      if (
+        !plain(route) ||
+        Object.keys(route).some((k) => !['baseUrl', 'apiKey'].includes(k)) ||
+        typeof route.baseUrl !== 'string' ||
+        route.baseUrl.length > 500 ||
+        (route.apiKey !== undefined && (typeof route.apiKey !== 'string' || route.apiKey.length > 2048))
+      )
+        throw Error('服务设置格式有误。')
       const baseUrl = route.baseUrl.trim().replace(/\/+$/, '')
       endpoint(baseUrl)
       if (/[\\\s]/.test(baseUrl)) throw Error('请检查服务地址。')
@@ -42,6 +65,7 @@ export function updateSettings(current: Settings, changes: Partial<Settings>): S
   endpoint(next.baseUrl)
   if (/\\/i.test(next.baseUrl) || /\s/.test(next.baseUrl)) throw new Error('请检查 API 服务地址。')
   if (new URL(next.baseUrl).pathname === '/') next.baseUrl += '/v1'
+  if (next.baseUrl.length > 500) throw Error('请检查 API 服务地址。')
   if (next.baseUrl !== current.baseUrl && !changes.apiKey) next.apiKey = ''
   if (
     !['balanced', 'lively', 'quiet'].includes(next.frequency) ||
@@ -60,8 +84,19 @@ export function updateSettings(current: Settings, changes: Partial<Settings>): S
   return next
 }
 
-export function isLocal(url: string) {
-  return ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(url).hostname)
+export { isLocal } from './url'
+
+export function sameRoutes(a: Routes, b: Routes) {
+  return services.every((k) => a[k]?.baseUrl === b[k]?.baseUrl && a[k]?.apiKey === b[k]?.apiKey)
+}
+
+export function missingRoutes(routes: Routes, saved: Service[]) {
+  return services
+    .filter((k) => {
+      const r = routes[k]
+      return r && (!r.baseUrl.trim() || (!r.apiKey?.trim() && !(r.apiKey === undefined && saved.includes(k))))
+    })
+    .map((k) => ({ asr: '转录', vision: '视觉', realtime: '实时语音', tts: '朗读' })[k])
 }
 
 export function mask(c: Settings): Settings {

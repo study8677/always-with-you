@@ -1,11 +1,12 @@
-import { destinations } from '../settings'
+import { destinations, missingRoutes } from '../settings'
 import { useEffect, useRef, useState } from 'react'
 import { Check, KeyRound, LoaderCircle, Terminal, Trash2, ShieldCheck, Headphones } from 'lucide-react'
 import { type Service, type Bridge, type Settings, type View } from '../shared'
 
 export function ConnectionPanel({ v, api, close }: { v: View; api: Bridge; close: () => void }) {
   const [form, setForm] = useState(v.settings)
-  const [remember, setRemember] = useState(v.keySaved)
+  const canRemember = api.platform === 'darwin' || api.platform === 'win32'
+  const [remember, setRemember] = useState(canRemember && v.keySaved)
   const [checking, setChecking] = useState(false)
   const [saving, setSaving] = useState(false)
   const [info, setInfo] = useState('')
@@ -156,21 +157,8 @@ export function ConnectionPanel({ v, api, close }: { v: View; api: Bridge; close
               routes: enabledRoutes,
               ...(form.apiKey.trim() ? { apiKey: form.apiKey.trim() } : {}),
             }
-    if (
-      !codex &&
-      mode === 'save' &&
-      Object.entries(enabledRoutes).some(
-        ([k, r]) =>
-          !r?.baseUrl.trim() ||
-          (!r.apiKey?.trim() && !(r.apiKey === undefined && v.routeKeys.includes(k as Service))),
-      )
-    ) {
-      const missing = Object.keys(enabledRoutes)
-        .filter((k) => {
-          const r = form.routes[k as Service]
-          return !r?.apiKey?.trim() && (!v.routeKeys.includes(k as Service) || r?.apiKey !== undefined)
-        })
-        .map((k) => ({ asr: '转录', vision: '视觉', realtime: '实时语音', tts: '朗读' })[k])
+    const missing = missingRoutes(enabledRoutes, v.routeKeys)
+    if (!codex && mode !== 'forget' && missing.length) {
       setError('请填写' + missing.join('、') + '的独立地址和密钥，或取消独立配置。')
       return
     }
@@ -286,10 +274,11 @@ export function ConnectionPanel({ v, api, close }: { v: View; api: Bridge; close
                   <label className="checkline">
                     <input
                       type="checkbox"
+                      disabled={!canRemember}
                       checked={remember}
                       onChange={(e) => setRemember(e.target.checked)}
                     />
-                    用系统加密记住密钥
+                    {canRemember ? '用系统加密记住密钥' : '当前平台仅支持本次使用密钥'}
                   </label>
                   {(v.hasKey || v.keySaved) && (
                     <button className="text" onClick={() => connect('forget')}>

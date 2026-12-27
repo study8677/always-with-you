@@ -1,8 +1,10 @@
-import { app, BrowserWindow, ipcMain, Menu, nativeImage, powerMonitor, shell, Tray } from 'electron'
+import { app, dialog, BrowserWindow, ipcMain, Menu, nativeImage, powerMonitor, shell, Tray } from 'electron'
 import { join } from 'node:path'
-import { appendFile, existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import {
   defaults,
+  services,
+  type ChatInput,
   type Action,
   type Metric,
   type Push,
@@ -11,11 +13,11 @@ import {
   type View,
 } from './shared'
 import { findCodex } from './perception/codex'
-import { serialize, unlock } from './credentials'
-import { LiveVoice, synthesize } from './voice/live'
-import { destination, mask } from './settings'
-import { services, type ChatInput } from './shared'
-import { updateSettings } from './settings'
+import { appendLog, openWithRecovery, writePrivateJson, privateFile } from './storage'
+import { assertSender, assertAction, audioOnly } from './ipc'
+import { hasSavedKeys, savePreferences, unlock, type SavedKeys } from './credentials'
+import { LiveVoice, synthesize, probeVoice } from './voice/live'
+import { destination, mask, sameRoutes, updateSettings } from './settings'
 import { Runtime } from './runtime'
 import { Perception, listSources, ScreenError } from './perception'
 import { localVoiceReady, transcribe } from './voice/main'
@@ -30,6 +32,7 @@ let choices: Source[] = []
 let modelIssue: string | undefined
 let terminating = false
 let audioSeq = 0
+let audioFloor = 0
 let panelOpen = false
 let panelTimer: NodeJS.Timeout | undefined
 let requested: AbortController | undefined
@@ -55,7 +58,8 @@ function protectPanel(active: boolean) {
     }, 350)
   }
 }
-let encryptedKey = ''
+let savedKeys: SavedKeys = {}
+let turnGeneration = 0
 let partial = ''
 let live: LiveVoice | undefined
 let responding: LiveVoice | undefined
@@ -66,12 +70,12 @@ function models() {
   return new Perception(config, record, undefined, { ...config, ...destination(config, 'vision') })
 }
 function stopAudio() {
-  audioSeq++
+  audioFloor = ++audioSeq
   speechCtl.abort()
   speechCtl = new AbortController()
   speechQueue = Promise.resolve()
   alreadySpoken = false
-  push({ kind: 'stop' })
+  push({ kind: 'stop', seq: audioFloor })
 }
 function speak(text: string) {
   if (!config.sound) return false
@@ -144,12 +148,7 @@ const logPath = join(root, 'events.log')
 
 function log(event: string, detail?: Record<string, unknown>) {
   // Never log raw text, screenshots, audio, provider bodies, or selected window names.
-  try {
-    if (existsSync(logPath) && statSync(logPath).size > 1_000_000) renameSync(logPath, logPath + '.previous')
-    appendFile(logPath, JSON.stringify({ time: Date.now(), event, ...detail }) + '\n', () => {})
-  } catch {
-    /* Diagnostics must not interrupt conversations. */
-  }
+  appendLog(logPath, event, detail)
 }
 function push(message: Push) {
   if (!terminating && win && !win.isDestroyed() && !win.webContents.isDestroyed())
@@ -178,7 +177,7 @@ function sync() {
     partial,
     routeKeys: services.filter((k) => !!config.routes[k]?.apiKey),
     hasKey: !!config.apiKey,
-    keySaved: !!encryptedKey,
+    keySaved: hasSavedKeys(savedKeys),
     codexFound,
     source,
     metrics,
@@ -265,16 +264,8 @@ async function testConnection(patch: Partial<Settings>, voice = false) {
   try {
     if (voice && next.provider === 'api' && next.voiceMode !== 'file') {
       const channel = new LiveVoice(next, () => {})
-      const stop = () => channel.close()
-      ctl.signal.addEventListener('abort', stop, { once: true })
-      const timer = setTimeout(stop, 12000)
-      try {
-        await channel.connected()
-        return
-      } finally {
-        clearTimeout(timer)
-        channel.close()
-      }
+      await probeVoice(channel, ctl.signal)
+      return
     }
     const test = new Perception(next, () => {})
     let valid = false
@@ -301,6 +292,7 @@ async function testConnection(patch: Partial<Settings>, voice = false) {
 }
 
 function stopAsr() {
+  turnGeneration++
   asr?.abort()
   asr = undefined
   live?.close()
@@ -355,6 +347,7 @@ async function sample() {
 async function freshScene(signal: AbortSignal) {
   stopSampling()
   if (!source || shielding()) return
+  const generation = turnGeneration
   const ctl = (requested = new AbortController())
   try {
     const { scene } = await provider.observe(source.id, AbortSignal.any([signal, ctl.signal]), true)
@@ -367,8 +360,10 @@ async function freshScene(signal: AbortSignal) {
     }
     return undefined
   } finally {
-    if (requested === ctl) requested = undefined
-    schedule(config.sampleSeconds * 1000)
+    if (requested === ctl) {
+      requested = undefined
+      if (generation === turnGeneration) schedule(config.sampleSeconds * 1000)
+    }
   }
 }
 async function recognize(wav: Uint8Array) {
@@ -379,7 +374,8 @@ async function recognize(wav: Uint8Array) {
   const start = Date.now()
   const model = stream ? config.streamModel : config.cloudAsr ? config.asrModel : 'whisper.cpp'
   const pinned = provider
-  if (source && !shielding()) pinned.pin(source.id)
+  const generation = ++turnGeneration
+  const pin = source && !shielding() ? pinned.pin(source.id) : undefined
   sync()
   try {
     const text = stream
@@ -418,8 +414,8 @@ async function recognize(wav: Uint8Array) {
   } finally {
     stream?.close()
     if (responding === stream) responding = undefined
-    if (!ctl.signal.aborted && !runtime.snapshot().listening) {
-      pinned.drop()
+    if (generation === turnGeneration && !ctl.signal.aborted && !runtime.snapshot().listening) {
+      if (pin) pinned.drop(pin)
       schedule(config.sampleSeconds * 1000)
     }
   }
@@ -436,30 +432,33 @@ async function settings(patch: Partial<Settings>, saveKey?: boolean) {
 async function writeSettings(patch: Partial<Settings>, saveKey?: boolean) {
   const next = updateSettings(config, patch)
   const resample = next.sampleSeconds !== config.sampleSeconds
-  const connection = (
-    [
-      'provider',
-      'baseUrl',
-      'apiKey',
-      'chatModel',
-      'visionModel',
-      'cloudAsr',
-      'asrModel',
-      'routes',
-      'voiceMode',
-      'ttsMode',
-      'ttsModel',
-      'ttsVoice',
-      'ttsSpeed',
-      'realtimeModel',
-      'realtimeVoice',
-      'streamModel',
-    ] as const
-  ).some((k) => config[k] !== next[k])
+  const connection =
+    (
+      [
+        'provider',
+        'baseUrl',
+        'apiKey',
+        'chatModel',
+        'visionModel',
+        'cloudAsr',
+        'asrModel',
+        'voiceMode',
+        'ttsMode',
+        'ttsModel',
+        'ttsVoice',
+        'ttsSpeed',
+        'realtimeModel',
+        'realtimeVoice',
+        'streamModel',
+      ] as const
+    ).some((k) => config[k] !== next[k]) || !sameRoutes(config.routes, next.routes)
   if (connection && runtime.snapshot().status !== 'idle') throw Error('更换模型前，请先结束本次陪伴。')
-  const saved = await serialize(next, saveKey ?? !!encryptedKey)
-  writeFileSync(settingsPath + '.tmp', JSON.stringify(saved, null, 2), { mode: 0o600 })
-  renameSync(settingsPath + '.tmp', settingsPath)
+  const replaced =
+    config.apiKey !== next.apiKey ||
+    config.baseUrl !== next.baseUrl ||
+    !sameRoutes(config.routes, next.routes)
+  const saved = await savePreferences(next, savedKeys, saveKey, replaced)
+  writePrivateJson(settingsPath, saved)
   if (config.mic && !next.mic) {
     stopAsr()
     runtime.speechCancel()
@@ -470,12 +469,12 @@ async function writeSettings(patch: Partial<Settings>, saveKey?: boolean) {
     runtime.playing(false)
   }
   config = next
-  encryptedKey = saved.encryptedKey
+  savedKeys = { encryptedKey: saved.encryptedKey, encryptedRoutes: saved.encryptedRoutes }
   if (patch.frequency !== undefined) runtime.restoreFrequency()
+  if (replaced || saveKey === false || next.provider === 'codex') modelIssue = undefined
   if (connection) {
     source = undefined
     choices = []
-    modelIssue = undefined
   }
   if (connection || resample) {
     stopSampling()
@@ -550,12 +549,22 @@ function handle(a: Action) {
         runtime.speechStart()
         if (config.provider === 'api' && config.voiceMode !== 'file') {
           try {
-            const channel: LiveVoice = new LiveVoice(config, (delta) => {
-              if (live === channel) {
-                partial = (partial + delta).slice(-220)
-                sync()
-              }
-            })
+            const channel: LiveVoice = new LiveVoice(
+              config,
+              (delta) => {
+                if (live === channel) {
+                  partial = (partial + delta).slice(-220)
+                  sync()
+                }
+              },
+              (reason) => {
+                if (live !== channel) return
+                stopAsr()
+                runtime.speechCancel()
+                notify(reason)
+                schedule()
+              },
+            )
             live = channel
           } catch {
             runtime.speechCancel()
@@ -579,12 +588,22 @@ function handle(a: Action) {
       protectPanel(a.active)
       break
     case 'playing':
-      if (a.active || a.seq === audioSeq) runtime.playing(a.active)
+      // System speech reports a single start even if several sentences are already queued.
+      if (a.active ? a.seq > audioFloor && a.seq <= audioSeq : a.seq === audioSeq) runtime.playing(a.active)
       break
-    case 'submit':
+    case 'submit': {
       stopAsr()
-      void runtime.message(a.text).finally(() => schedule(config.sampleSeconds * 1000))
+      const generation = turnGeneration
+      void runtime
+        .message(a.text)
+        .catch(() => {
+          if (generation === turnGeneration) notify('暂时没能接上对话。')
+        })
+        .finally(() => {
+          if (generation === turnGeneration) schedule(config.sampleSeconds * 1000)
+        })
       break
+    }
     case 'settings':
       return settings(a.patch, a.saveKey)
     case 'forget':
@@ -613,9 +632,15 @@ function show() {
   }
 }
 async function boot() {
+  try {
+    privateFile(logPath)
+    privateFile(logPath + '.previous')
+  } catch {
+    /* Diagnostics are optional. */
+  }
   if (existsSync(settingsPath)) {
     try {
-      const saved = JSON.parse(readFileSync(settingsPath, 'utf8'))
+      const { encryptedKey, encryptedRoutes, ...saved } = JSON.parse(readFileSync(settingsPath, 'utf8'))
       // Never switch an old local setup to a cloud service automatically.
       const { name, style, remember, mic, sound, frequency, voice, sampleSeconds } = saved
       const pref = { name, style, remember, mic, sound, frequency, voice, sampleSeconds }
@@ -626,10 +651,14 @@ async function boot() {
           : Object.fromEntries(Object.entries(pref).filter(([, v]) => v !== undefined)),
       )
       config = mask(config)
-      if (saved.provider && typeof saved.encryptedKey === 'string' && saved.encryptedKey) {
-        encryptedKey = saved.encryptedKey
+      if (saved.provider && hasSavedKeys({ encryptedKey, encryptedRoutes })) {
+        savedKeys = { encryptedKey, encryptedRoutes }
         try {
-          config = await unlock(config, saved)
+          config = await unlock(config, savedKeys, (keys) => {
+            const { apiKey: _, ...publicFields } = mask(config)
+            writePrivateJson(settingsPath, { ...publicFields, ...keys })
+            savedKeys = keys
+          })
         } catch {
           modelIssue = '无法解锁密钥，请在模型连接中重新填写。'
         }
@@ -661,6 +690,7 @@ async function boot() {
   })
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   win.webContents.on('will-navigate', (e) => e.preventDefault())
+  win.webContents.on('will-attach-webview', (e) => e.preventDefault())
   const webSession = win.webContents.session
   webSession.setPermissionCheckHandler(
     (web, permission) =>
@@ -673,8 +703,9 @@ async function boot() {
         !!runtime &&
         running() &&
         config.mic &&
+        details.isMainFrame &&
         'mediaTypes' in details &&
-        !details.mediaTypes?.includes('video'),
+        audioOnly(details.mediaTypes),
     )
   })
   win.on('close', (e) => {
@@ -686,6 +717,7 @@ async function boot() {
   win.on('closed', () => app.quit())
   win.webContents.on('render-process-gone', () => handle({ type: 'end' }))
   win.webContents.on('did-start-loading', () => {
+    clearTimeout(panelTimer)
     panelOpen = false
     if (runtime) handle({ type: 'end' })
   })
@@ -693,19 +725,30 @@ async function boot() {
   tray = new Tray(icon.resize({ width: 20, height: 20 }))
   if (process.platform !== 'darwin') tray.on('click', show)
   provider = models()
-  runtime = new Runtime(join(root, 'memory.sqlite'), {
-    freshScene,
-    canComment: (signal) =>
-      source && !shielding() ? provider.stillCurrent(source.id, signal) : Promise.resolve(false),
-    chat: converse,
-    log,
-    speak,
-    stopAudio,
-    changed: sync,
-    error: notify,
+  runtime = openWithRecovery(
+    join(root, 'memory.sqlite'),
+    (file) =>
+      new Runtime(file, {
+        freshScene,
+        canComment: (signal) =>
+          source && !shielding() ? provider.stillCurrent(source.id, signal) : Promise.resolve(false),
+        chat: converse,
+        log,
+        speak,
+        stopAudio,
+        changed: sync,
+        error: notify,
+      }),
+    () =>
+      dialog.showErrorBox('本地记忆已重建', '原有记忆库已损坏，已在应用数据目录保留副本，新的记忆库为空。'),
+  )
+  ipcMain.handle('action', (event, command: unknown) => {
+    assertSender(event, win.webContents)
+    assertAction(command, config)
+    return handle(command)
   })
-  ipcMain.handle('action', (_, command: Action) => handle(command))
-  ipcMain.handle('sources', async () => {
+  ipcMain.handle('sources', async (event) => {
+    assertSender(event, win.webContents)
     choices = []
     requireConnection(config)
     try {
@@ -719,10 +762,13 @@ async function boot() {
         : { message: '无法生成窗口预览，请刷新后重试。', canOpenSettings: false }
     }
   })
-  ipcMain.handle('memories', () => runtime.memories())
+  ipcMain.handle('memories', (event) => {
+    assertSender(event, win.webContents)
+    return runtime.memories()
+  })
   powerMonitor.on('lock-screen', () => handle({ type: 'pause' }))
   powerMonitor.on('suspend', () => handle({ type: 'pause' }))
-  void win.loadFile(join(__dirname, 'index.html'))
+  await win.loadFile(join(__dirname, 'index.html'))
 }
 if (!app.requestSingleInstanceLock()) app.quit()
 else {
@@ -730,11 +776,18 @@ else {
   app.on('activate', show)
   app.on('before-quit', () => {
     terminating = true
+    clearTimeout(panelTimer)
     probe?.abort()
     stopSampling()
     stopAsr()
     runtime?.close()
     tray?.destroy()
   })
-  app.whenReady().then(boot)
+  app
+    .whenReady()
+    .then(boot)
+    .catch(() => {
+      dialog.showErrorBox('AWY 启动失败', '请检查本机存储空间和应用数据目录权限后重试。')
+      app.quit()
+    })
 }
