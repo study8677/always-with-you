@@ -79,6 +79,7 @@ export class SpeechGate {
   }
 
   accept(frame: Float32Array) {
+    if (!frame.length) return
     let energy = 0
     for (const sample of frame) energy += sample * sample
     const rms = Math.sqrt(energy / frame.length)
@@ -138,7 +139,7 @@ export class SpeechGate {
 
 // 20 ms at 16 kHz -> 20 ms signed little-endian 24 kHz PCM.
 export function realtimePcm(frame: Float32Array) {
-  const bytes = new Uint8Array(frame.length * 3)
+  const bytes = new Uint8Array(Math.floor((frame.length * 3) / 2) * 2)
   const out = new DataView(bytes.buffer)
   for (let i = 0; i < bytes.length / 2; i++) {
     const x = (i * 2) / 3,

@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
-import { accessSync, constants, mkdtempSync, rmSync, statSync } from 'node:fs'
+import { accessSync, constants, mkdtempSync, statSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
 import { PerceptionError } from './model'
@@ -103,6 +104,16 @@ function argumentsFor(cwd: string) {
   return ['app-server', '--listen', 'stdio://', ...config.flatMap((value) => ['-c', value])]
 }
 
+function approved(value: unknown, origin: string) {
+  if (value == null) return true
+  if (typeof value !== 'string') return false
+  try {
+    const url = new URL(value)
+    return url.origin === origin && url.protocol === 'https:' && !url.username && !url.password
+  } catch {
+    return false
+  }
+}
 const unavailable = () => new PerceptionError('Codex 未能完成回复，请检查 CLI 版本、登录和可用额度。')
 const isolation = () =>
   new PerceptionError('无法确认 Codex 工具已隔离，已停止请求。请更新 CLI 或改用 API 密钥。')
@@ -125,6 +136,7 @@ export async function codexText(prompt: string, signal: AbortSignal, imageDataUr
         cwd,
         env: childEnv(cwd),
         shell: false,
+        detached: process.platform !== 'win32',
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'ignore'],
       })
@@ -132,6 +144,8 @@ export async function codexText(prompt: string, signal: AbortSignal, imageDataUr
         answer = '',
         threadId = '',
         model = ''
+      let total = 0
+      let closed = false
       let stopped = false
       let expectedId = 1
       const finish = (reason?: Error) => {
@@ -139,16 +153,33 @@ export async function codexText(prompt: string, signal: AbortSignal, imageDataUr
         stopped = true
         clearTimeout(timer)
         signal.removeEventListener('abort', abort)
+        const done = () => (reason !== undefined ? reject(reason) : resolve(answer))
+        if (!child.pid || closed) return done()
+        const fallback = setTimeout(done, 500)
+        child.once('close', () => {
+          clearTimeout(fallback)
+          done()
+        })
+        if (process.platform !== 'win32') {
+          try {
+            process.kill(-child.pid, 'SIGKILL')
+            return
+          } catch {
+            /* Already exited or no process group. */
+          }
+        }
         if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
-        if (reason !== undefined) reject(reason)
-        else resolve(answer)
       }
       const abort = () => finish(signal.reason ?? new DOMException('Aborted', 'AbortError'))
       signal.addEventListener('abort', abort, { once: true })
       const timer = setTimeout(() => finish(new PerceptionError('Codex 回复超时，请稍后重试。')), 30_000)
       child.on('error', () => finish(unavailable()))
-      child.on('close', () => finish(unavailable()))
+      child.once('close', () => {
+        closed = true
+        if (!stopped) finish(unavailable())
+      })
       child.stdin.on('error', () => finish(unavailable()))
+      child.stdout.on('error', () => finish(unavailable()))
       const send = (id: number | undefined, method: string, params: unknown) =>
         child.stdin.write(JSON.stringify({ id, method, params }) + '\n')
 
@@ -170,8 +201,13 @@ export async function codexText(prompt: string, signal: AbortSignal, imageDataUr
           if (!model) return finish(unavailable())
           send(3, 'config/read', { cwd, includeLayers: false })
         } else if (id === 3) {
-          const endpoint = result.config.chatgpt_base_url
-          if (endpoint && new URL(endpoint).origin !== 'https://chatgpt.com') return finish(isolation())
+          const config = result.config
+          if (
+            !approved(config.chatgpt_base_url, 'https://chatgpt.com') ||
+            !approved(config.openai_base_url, 'https://api.openai.com') ||
+            !approved(config.model_providers?.openai?.base_url, 'https://api.openai.com')
+          )
+            return finish(isolation())
           const servers = Object.keys(result.config.mcp_servers ?? {})
           send(4, 'thread/start', {
             cwd,
@@ -233,8 +269,11 @@ export async function codexText(prompt: string, signal: AbortSignal, imageDataUr
             method === 'item/completed' &&
             params.item.type === 'agentMessage' &&
             params.item.phase !== 'commentary'
-          )
+          ) {
+            if (typeof params.item.text !== 'string' || params.item.text.length > 65536)
+              return finish(unavailable())
             answer = params.item.text.trim()
+          }
         } else if (method === 'turn/completed') {
           finish(
             params.threadId === threadId && params.turn.status === 'completed' && answer
@@ -246,8 +285,10 @@ export async function codexText(prompt: string, signal: AbortSignal, imageDataUr
       }
 
       child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+        if (stopped) return
+        total += Buffer.byteLength(chunk)
+        if (total > 5_000_000) return finish(unavailable())
         output += chunk
-        if (output.length > 5_000_000) return finish(unavailable())
         const lines = output.split('\n')
         output = lines.pop()!
         for (const line of lines) {
@@ -266,6 +307,6 @@ export async function codexText(prompt: string, signal: AbortSignal, imageDataUr
       })
     })
   } finally {
-    rmSync(cwd, { recursive: true, force: true })
+    await rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 }).catch(() => {})
   }
 }

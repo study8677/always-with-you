@@ -1,3 +1,4 @@
+import { boundedBytes, ReflectionGuard } from '../response'
 import WebSocket from 'ws'
 import type { ChatInput, Settings } from '../shared'
 import { destination } from '../settings'
@@ -35,17 +36,23 @@ export class LiveVoice {
   private committed = false
   private onPcm?: (bytes: Uint8Array) => void
   private deadline: ReturnType<typeof setTimeout>
-  private key: string
+  private transcribed = false
+  private readonly keys: string[]
+  private readonly inputGuard: ReflectionGuard
+  private readonly outputGuard: ReflectionGuard
   readonly native: boolean
 
   constructor(
     c: Settings,
     private partial: (delta: string) => void,
+    private onFailure?: (reason: string) => void,
   ) {
     this.native = c.voiceMode === 'native'
     const route = destination(c, this.native ? 'realtime' : 'asr')
     if (!route.apiKey) throw new PerceptionError('请配置语音服务密钥。')
-    this.key = route.apiKey
+    this.keys = [c.apiKey, ...Object.values(c.routes).map((r) => r.apiKey ?? '')]
+    this.inputGuard = new ReflectionGuard(this.keys)
+    this.outputGuard = new ReflectionGuard(this.keys)
     const url = new URL(endpoint(route.baseUrl))
     url.pathname = url.pathname.replace(/chat\/completions$/, 'realtime')
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
@@ -80,37 +87,45 @@ export class LiveVoice {
         if (e.type === 'error' || e.type === 'conversation.item.input_audio_transcription.failed') {
           this.close('实时语音服务拒绝了请求，请检查密钥、模型、声音和转录配置。')
         } else if (e.type === 'session.updated') {
-          if (e.session?.audio?.input?.turn_detection) return this.close('语音服务未关闭自动发言。')
+          if (e.session?.audio?.input?.turn_detection !== null) return this.close('语音服务未关闭自动发言。')
           this.ready = true
           this.handshake.resolve()
-          for (const msg of this.pending) this.send(JSON.parse(msg))
+          for (const msg of this.pending) if (!this.closed && ws.readyState === WebSocket.OPEN) ws.send(msg)
           this.pending = []
-        } else if (e.type === 'conversation.item.input_audio_transcription.delta') {
-          if (typeof e.delta === 'string' && !e.delta.includes(this.key)) this.partial(e.delta)
-        } else if (e.type === 'conversation.item.input_audio_transcription.completed' && this.committed) {
-          if (typeof e.transcript !== 'string' || e.transcript.includes(this.key))
-            return this.close('转录内容异常。')
+        } else if (!this.ready) return
+        else if (e.type === 'conversation.item.input_audio_transcription.delta' && !this.transcribed) {
+          if (typeof e.delta !== 'string') return this.close('转录内容异常。')
+          const safe = this.inputGuard.push(e.delta)
+          if (safe) this.partial(safe.slice(-220))
+        } else if (
+          e.type === 'conversation.item.input_audio_transcription.completed' &&
+          this.committed &&
+          !this.transcribed
+        ) {
+          const text = this.checked(e.transcript)
+          this.transcribed = true
           clearTimeout(this.deadline)
-          this.transcript.resolve(e.transcript.trim())
+          this.deadline = setTimeout(() => this.close('实时语音等待超时。'), 35000)
+          this.transcript.resolve(text.trim())
         } else if (this.onPcm) {
           if (e.type === 'response.output_audio.delta') {
+            if (typeof e.delta !== 'string' || !e.delta) return this.close('语音输出格式异常。')
             const data = Buffer.from(e.delta, 'base64')
+            if (!data.length || data.toString('base64') !== e.delta) return this.close('语音输出格式异常。')
             this.received += data.length
             if (this.received > 48000 * 60 || data.length % 2) return this.close('语音输出过长或格式异常。')
             this.onPcm(data)
           } else if (e.type === 'response.output_audio_transcript.delta') {
+            if (typeof e.delta !== 'string') return this.close('实时回复格式异常。')
+            this.outputGuard.push(e.delta)
             this.output = (this.output + e.delta).slice(0, 2000)
-          } else if (e.type === 'response.output_audio_transcript.done' && e.transcript)
-            this.output = e.transcript
+          } else if (e.type === 'response.output_audio_transcript.done')
+            this.output = this.checked(e.transcript)
           else if (e.type === 'response.done') {
-            if (
-              e.response?.status !== 'completed' ||
-              !this.received ||
-              !this.output.trim() ||
-              this.output.includes(this.key)
-            )
+            if (e.response?.status !== 'completed' || !this.received || !this.output.trim())
               return this.close('实时回复未完成。')
-            this.reply.resolve(this.output.trim())
+            this.onPcm = undefined
+            this.reply.resolve(this.checked(this.output).trim())
           }
         }
       } catch {
@@ -121,6 +136,11 @@ export class LiveVoice {
     ws.on('close', () => this.close('实时语音已断开，请重新说话。'))
   }
 
+  private checked(value: unknown) {
+    if (typeof value !== 'string') throw Error()
+    new ReflectionGuard(this.keys).push(value)
+    return value.slice(0, 2000)
+  }
   private send(event: Send) {
     if (this.closed) return
     const text = JSON.stringify(event)
@@ -144,7 +164,8 @@ export class LiveVoice {
   }
   async respond(input: ChatInput, signal: AbortSignal, play: (bytes: Uint8Array) => void) {
     signal.throwIfAborted()
-    if (!this.native || this.ended || !this.committed) throw new PerceptionError('无法继续实时会话。')
+    if (!this.native || this.ended || !this.transcribed) throw new PerceptionError('无法继续实时会话。')
+    if (this.closed) return this.reply.promise
     this.ended = true
     this.onPcm = play
     const cancel = () => this.close()
@@ -179,7 +200,8 @@ export class LiveVoice {
       this.close()
     }
   }
-  close(reason = '本次语音已取消。') {
+  close(failure?: string) {
+    const reason = failure ?? '本次语音已取消。'
     if (this.closed) return
     this.closed = true
     clearTimeout(this.deadline)
@@ -189,6 +211,24 @@ export class LiveVoice {
     this.transcript.reject(new PerceptionError(reason))
     this.reply.reject(new PerceptionError(reason))
     this.socket.terminate()
+    if (!this.committed && failure) this.onFailure?.(failure)
+  }
+}
+
+export async function probeVoice(channel: Pick<LiveVoice, 'connected' | 'close'>, signal: AbortSignal) {
+  const stop = () => channel.close()
+  if (signal.aborted) {
+    stop()
+    signal.throwIfAborted()
+  }
+  signal.addEventListener('abort', stop, { once: true })
+  const timer = setTimeout(() => channel.close('语音连接测试超时。'), 12000)
+  try {
+    await channel.connected()
+  } finally {
+    clearTimeout(timer)
+    signal.removeEventListener('abort', stop)
+    channel.close()
   }
 }
 
@@ -200,10 +240,11 @@ export async function synthesize(
 ) {
   const { baseUrl, apiKey } = destination(c, 'tts')
   if (!apiKey) throw new Error('朗读密钥未配置。')
+  const request = AbortSignal.any([signal, AbortSignal.timeout(20000)])
   const res = await fetch(endpoint(baseUrl).replace(/chat\/completions$/, 'audio/speech'), {
     method: 'POST',
     redirect: 'error',
-    signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]),
+    signal: request,
     headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
     body: JSON.stringify({
       model: c.ttsModel,
@@ -213,17 +254,21 @@ export async function synthesize(
       speed: c.ttsSpeed,
     }),
   })
-  if (!res.ok || !res.body || res.headers.get('content-type')?.includes('json')) {
+  const type = res.headers.get('content-type')?.split(';')[0].trim().toLowerCase()
+  if (
+    !res.ok ||
+    !res.body ||
+    !type ||
+    !['audio/pcm', 'audio/l16', 'application/octet-stream'].includes(type)
+  ) {
     await res.body?.cancel()
     throw Error('无法获取朗读音频。')
   }
   let tail = Buffer.alloc(0),
     total = 0
-  for await (const part of res.body) {
-    signal.throwIfAborted()
-    const data = Buffer.concat([tail, part])
+  for await (const part of boundedBytes(res, 48000 * 60, request)) {
     total += part.length
-    if (total > 48000 * 60) throw Error('语音超过长度限制。')
+    const data = Buffer.concat([tail, part])
     const end = data.length - (data.length % 2)
     if (end) play(data.subarray(0, end))
     tail = Buffer.from(data.subarray(end))

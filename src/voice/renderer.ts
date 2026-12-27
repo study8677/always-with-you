@@ -56,6 +56,7 @@ export class Microphone {
         t.onended = lost
       })
       const context = (this.context = new AudioContext({ sampleRate: rate, latencyHint: 'interactive' }))
+      if (context.sampleRate !== rate) throw new DOMException('', 'NotSupportedError')
       const url = URL.createObjectURL(new Blob([processor], { type: 'text/javascript' }))
       try {
         await context.audioWorklet.addModule(url)
@@ -81,7 +82,9 @@ export class Microphone {
       const message =
         error instanceof DOMException && error.name === 'NotAllowedError'
           ? '请在系统隐私设置中允许 AWY 使用麦克风。'
-          : '麦克风无法启动，请检查设备、权限和音频设置。'
+          : error instanceof DOMException && error.name === 'NotSupportedError'
+            ? '麦克风不支持 16 kHz 采样率，请更换音频设备。'
+            : '麦克风无法启动，请检查设备、权限和音频设置。'
       this.events.onError(message)
       throw new Error(message)
     }
@@ -119,6 +122,7 @@ export class Speaker {
   private readonly events: SpeakerEvents
   private queue: Array<{ text: string; voice?: string }> = []
   private current?: SpeechSynthesisUtterance
+  private watchdog?: ReturnType<typeof setTimeout>
   private waiting?: ReturnType<typeof setTimeout>
 
   constructor(events: SpeakerEvents = {}) {
@@ -137,15 +141,16 @@ export class Speaker {
   }
 
   private play(first: boolean, attempts = 0) {
+    clearTimeout(this.watchdog)
+    this.current = undefined
     const item = this.queue[0]
     if (!item) {
-      this.current = undefined
       this.events.onEnd?.()
       return
     }
     const voices = listVoices()
     const chosen = voices.find((v) => v.voiceURI === item.voice || v.name === item.voice) || voices[0]
-    if (!chosen) {
+    if (!chosen || !globalThis.SpeechSynthesisUtterance) {
       if (attempts < 12) {
         this.waiting = setTimeout(() => {
           this.waiting = undefined
@@ -167,15 +172,23 @@ export class Speaker {
     line.onend = () => {
       if (line === this.current) this.play(false)
     }
-    line.onerror = () => {
+    const failed = () => {
       if (line !== this.current) return
       this.stop()
       this.events.onError?.('语音播放失败，试试其他系统声音。')
     }
-    speechSynthesis.speak(line)
+    line.onerror = failed
+    this.watchdog = setTimeout(failed, 30000)
+    try {
+      if (!globalThis.speechSynthesis) return failed()
+      globalThis.speechSynthesis.speak(line)
+    } catch {
+      failed()
+    }
   }
 
   stop() {
+    clearTimeout(this.watchdog)
     clearTimeout(this.waiting)
     this.waiting = undefined
     this.queue = []

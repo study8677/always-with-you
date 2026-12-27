@@ -1,3 +1,4 @@
+import { privateFile } from '../storage'
 import { DatabaseSync } from 'node:sqlite'
 import type { Memory } from '../shared'
 
@@ -21,13 +22,31 @@ function extract(raw: string) {
     .normalize('NFKC')
     .trim()
     .replace(/[。.!！]+$/, '')
+  const variants: Record<string, string> = {
+    碼: '码',
+    驗: '验',
+    證: '证',
+    鑰: '钥',
+    銀: '银',
+    機: '机',
+    號: '号',
+    郵: '邮',
+    別: '别',
+    記: '记',
+    許: '许',
+    嗎: '吗',
+    歡: '欢',
+    麼: '么',
+    愛: '爱',
+  }
+  const check = value.replace(/[碼驗證鑰銀機號郵別記許嗎歡麼愛]/g, (c) => variants[c])
   if (
     !value ||
     value.length > 120 ||
-    sensitive.test(value) ||
+    sensitive.test(check) ||
     asksName.test(compact(value)) ||
-    /喜欢.{0,6}(?:什么|哪)|不要记|别记|不用记|不要保存|别保存|不用保存|不必记|不许记|[?？]|[吗嘛呢]$/.test(
-      value,
+    /喜[欢爱].{0,6}(?:什么|哪)|不要记|别记|不用记|不要保存|别保存|不用保存|不必记|不许记|[?？]|[吗嘛呢]$/.test(
+      check,
     )
   )
     return
@@ -65,13 +84,20 @@ export class MemoryStore {
 
   constructor(path: string) {
     this.db = new DatabaseSync(path)
-    this.db.exec(`
+    try {
+      if (path !== ':memory:') privateFile(path)
+      this.db.exec(`
+      PRAGMA busy_timeout=3000;
       PRAGMA secure_delete = ON;
       CREATE TABLE IF NOT EXISTS memories (
         id INTEGER PRIMARY KEY AUTOINCREMENT, fingerprint TEXT UNIQUE NOT NULL,
         text TEXT NOT NULL, kind TEXT NOT NULL, at INTEGER NOT NULL
       );
     `)
+    } catch (error) {
+      this.db.close()
+      throw error
+    }
   }
 
   private atomic<T>(change: () => T): T {
@@ -81,7 +107,11 @@ export class MemoryStore {
       this.db.exec('COMMIT')
       return result
     } catch (error) {
-      this.db.exec('ROLLBACK')
+      try {
+        this.db.exec('ROLLBACK')
+      } catch {
+        /* SQLite may have already rolled back. */
+      }
       throw error
     }
   }

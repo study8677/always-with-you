@@ -1,3 +1,4 @@
+import { readJsonBounded, ReflectionGuard } from '../response'
 import { codexText } from './codex'
 import { groundedReply } from './grounding'
 import type { ChatInput, Metric, ModelConfig, Scene } from '../shared'
@@ -29,6 +30,7 @@ function failure(error: unknown, signal: AbortSignal): Error {
 // desktopCapturer has no abort parameter. Release the turn immediately and
 // discard any late thumbnail instead of blocking a new request on the OS.
 async function waitForFrame(grab: typeof capture, sourceId: string, signal: AbortSignal) {
+  signal.throwIfAborted()
   let abort!: () => void
   const cancelled = new Promise<never>((_, reject) => {
     abort = () => reject(signal.reason)
@@ -66,10 +68,12 @@ export class Perception {
       error instanceof ScreenError ? error : new ScreenError('共享画面不可用，请重新选择。'),
     )
     this.snapshot = { id, at: Date.now(), frame, ctl }
-    this.expiry = setTimeout(() => this.drop(), 30_000)
+    this.expiry = setTimeout(() => this.drop(ctl), 30_000)
     this.expiry.unref()
+    return ctl
   }
-  drop() {
+  drop(token?: AbortController) {
+    if (token && this.snapshot?.ctl !== token) return
     clearTimeout(this.expiry)
     this.snapshot?.ctl.abort()
     this.snapshot = undefined
@@ -85,6 +89,13 @@ export class Perception {
     private readonly eye: ModelConfig = config,
   ) {}
 
+  private keys() {
+    return [
+      this.config.apiKey,
+      this.eye.apiKey,
+      ...Object.values(this.config.routes ?? {}).map((r) => r.apiKey ?? ''),
+    ]
+  }
   async stillCurrent(sourceId: string, signal: AbortSignal) {
     const last = this.latest
     if (!last || last.sourceId !== sourceId) return false
@@ -163,15 +174,18 @@ export class Perception {
           return { scene, delay }
         }
         const response = await complete(this.eye, request, 'vision', visionMessages(frame.jpg()))
-        const body = await response.json()
+        const body = await readJsonBounded<{
+          usage?: Usage
+          choices?: { message?: { content?: unknown } }[]
+        }>(response, request)
         request.throwIfAborted()
-        if (Number.isSafeInteger(body.usage?.prompt_tokens)) metric.inputTokens = body.usage.prompt_tokens
+        if (Number.isSafeInteger(body.usage?.prompt_tokens)) metric.inputTokens = body.usage?.prompt_tokens
         if (Number.isSafeInteger(body.usage?.completion_tokens))
-          metric.outputTokens = body.usage.completion_tokens
+          metric.outputTokens = body.usage?.completion_tokens
         const content = body.choices?.[0]?.message?.content
-        if (this.eye.apiKey && typeof content === 'string' && content.includes(this.eye.apiKey))
-          throw new PerceptionError('视觉服务返回了异常内容。')
+        if (typeof content === 'string') new ReflectionGuard(this.keys()).push(content)
         const scene = readScene(this.eye, content, at)
+        new ReflectionGuard(this.keys()).push([scene.app, scene.summary, scene.event].join('\n'))
         this.latest = { sourceId, pixels: frame.pixels, scene }
         metric.ok = true
         return { scene, delay }
@@ -203,13 +217,16 @@ export class Perception {
       const stream =
         this.config.provider === 'codex'
           ? codexReply(input, request)
-          : sentences(await complete(this.config, request, 'chat', chatMessages(input)), usage, request)
+          : sentences(
+              await complete(this.config, request, 'chat', chatMessages(input)),
+              usage,
+              request,
+              this.keys(),
+            )
       const maxSentences = input.action === 'COMMENT' || asksAboutScene(input) ? 1 : 2
       let chars = 0,
         count = 0
       for await (const line of stream) {
-        if (this.config.provider !== 'codex' && this.config.apiKey && line.includes(this.config.apiKey))
-          throw new PerceptionError('对话服务返回了异常内容。')
         const direct = !chars ? groundedReply(input, line) : undefined
         chars += line.length
         yield direct ?? line

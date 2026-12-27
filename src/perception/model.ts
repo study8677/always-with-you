@@ -1,3 +1,6 @@
+import { boundedBytes, ReflectionGuard } from '../response'
+import { isLocal } from '../url'
+import { needsEyes } from './grounding'
 import type { ChatInput, ModelConfig, Scene } from '../shared'
 
 export class PerceptionError extends Error {}
@@ -9,7 +12,7 @@ export function endpoint(base: string): string {
   } catch {
     throw new PerceptionError('请检查模型服务地址。')
   }
-  const loop = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)
+  const loop = isLocal(url)
   if (
     url.username ||
     url.password ||
@@ -49,7 +52,7 @@ export async function complete(
   const model = chat ? config.chatModel : config.visionModel
   const prefix = !chat && needsPrefix(config)
   const max = chat ? 160 : 256
-  const generation = /^gpt-[56]/.test(model)
+  const generation = /^(?:openai\/)?(?:gpt-[56]|o[134](?:[-.]|$))/.test(model)
     ? { max_completion_tokens: max }
     : { temperature: chat ? 0.22 : 0, max_tokens: max }
   const url = endpoint(config.baseUrl)
@@ -150,6 +153,7 @@ export function asksAboutScene(input: ChatInput) {
   if (/画面|屏幕/.test(input.text)) return true
   return (
     !!input.scene &&
+    needsEyes(input.text) &&
     /结果|结局|看[到见]|发生了什么|输赢|[赢输]了[吗么没]|刚[才刚].{0,10}(怎么|什么)|what happened|did (i|we) win/i.test(
       input.text,
     )
@@ -191,81 +195,103 @@ export interface Usage {
   completion_tokens?: number
 }
 
-async function* bytes(body: ReadableStream<Uint8Array>) {
-  const reader = body.getReader()
-  try {
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) return
-      yield value
+async function* records(response: Response, signal: AbortSignal) {
+  const decoder = new TextDecoder()
+  let buffer = ''
+  for await (const chunk of boundedBytes(response, 2_000_000, signal)) {
+    const lines = (buffer + decoder.decode(chunk, { stream: true })).split('\n')
+    buffer = lines.pop()!
+    if (buffer.length > 512_000) throw new PerceptionError('模型数据格式异常。')
+    for (const line of lines) {
+      if (line.length > 512_000) throw new PerceptionError('模型数据格式异常。')
+      yield line
     }
-  } finally {
-    await reader.cancel().catch(() => {})
+  }
+  yield buffer + decoder.decode()
+}
+
+async function* deltas(response: Response, usage: Usage, signal: AbortSignal) {
+  let finished = false
+  for await (const line of records(response, signal)) {
+    signal.throwIfAborted()
+    if (!line.startsWith('data:')) continue
+    const data = line.slice(5).trim()
+    if (data === '[DONE]') {
+      finished = true
+      break
+    }
+    if (!data) continue
+    let event
+    try {
+      event = JSON.parse(data)
+    } catch {
+      throw new PerceptionError('模型流格式异常。')
+    }
+    if (event.error) throw new PerceptionError('模型生成中断。')
+    if (event.usage) {
+      usage.prompt_tokens = event.usage.prompt_tokens
+      usage.completion_tokens = event.usage.completion_tokens
+    }
+    const choice = event.choices?.[0]
+    if (choice?.finish_reason) finished = true
+    const part = choice?.delta?.content
+    if (typeof part !== 'string') continue
+
+    yield part
+  }
+  signal.throwIfAborted()
+  if (!finished) throw new PerceptionError('模型流意外结束。')
+}
+
+const strip = (s: string) => s.replace(/[*#`“”]/g, '')
+async function* guardedText(response: Response, usage: Usage, signal: AbortSignal, keys: string[]) {
+  const raw = new ReflectionGuard(keys)
+  const visible = new ReflectionGuard(keys.map(strip).filter((k) => k.length >= 8))
+  try {
+    for await (const part of deltas(response, usage, signal)) yield visible.push(strip(raw.push(part)))
+    yield visible.push(strip(raw.finish())) + visible.finish()
+  } catch (error) {
+    signal.throwIfAborted()
+    if (error instanceof PerceptionError) throw error
+    throw new PerceptionError('对话服务返回了异常内容。')
   }
 }
 
 /** SSE records may span TCP chunks, including inside a Chinese character. */
-export async function* sentences(response: Response, usage: Usage, signal: AbortSignal) {
-  if (!response.body) throw new PerceptionError('模型没有返回内容。')
-  const decoder = new TextDecoder()
-  let buffer = '',
-    phrase = '',
-    finished = false,
-    thinking = false
-  stream: for await (const chunk of bytes(response.body)) {
-    signal.throwIfAborted()
-    buffer += decoder.decode(chunk, { stream: true })
-    if (buffer.length > 512_000) throw new PerceptionError('模型数据格式异常。')
-    const lines = buffer.split('\n')
-    buffer = lines.pop()!
-    for (const line of lines) {
+export async function* sentences(response: Response, usage: Usage, signal: AbortSignal, keys: string[] = []) {
+  const prefixes = ['<', '<t', '<th', '<thi', '<thin', '<think']
+  let phrase = '',
+    thinking = false,
+    hidden = ''
+  for await (const part of guardedText(response, usage, signal, keys)) {
+    for (const c of part) {
       signal.throwIfAborted()
-      if (!line.startsWith('data:')) continue
-      const data = line.slice(5).trim()
-      if (data === '[DONE]') {
-        finished = true
-        break stream
+      // Ignore inline reasoning even if tags and punctuation span multiple deltas.
+      if (thinking) {
+        hidden += c
+        if (hidden.endsWith('</think>')) {
+          hidden = ''
+          thinking = false
+        } else hidden = hidden.slice(-7)
+        continue
       }
-      if (!data) continue
-      let event
-      try {
-        event = JSON.parse(data)
-      } catch {
-        throw new PerceptionError('模型流格式异常。')
+      phrase += c
+      if (phrase.endsWith('<think>')) {
+        phrase = phrase.slice(0, -7)
+        if (/[\p{L}\p{N}]/u.test(phrase)) yield phrase.trim()
+        phrase = ''
+        thinking = true
+        continue
       }
-      if (event.error) throw new PerceptionError('模型生成中断。')
-      if (event.usage) {
-        usage.prompt_tokens = event.usage.prompt_tokens
-        usage.completion_tokens = event.usage.completion_tokens
-      }
-      const choice = event.choices?.[0]
-      if (choice?.finish_reason) finished = true
-      const part = choice?.delta?.content
-      if (typeof part !== 'string') continue
-      for (const c of part.replace(/[*#`“”]/g, '')) {
-        phrase += c
-        // Ignore inline reasoning even if tags and punctuation span multiple deltas.
-        if (thinking) {
-          if (phrase.endsWith('</think>')) {
-            phrase = ''
-            thinking = false
-          } else phrase = phrase.slice(-7)
-          continue
-        }
-        if (phrase.endsWith('<think>')) {
-          phrase = ''
-          thinking = true
-          continue
-        }
-        if (/[。！？!?；\n]/.test(c) || (phrase.length >= 12 && /[,，、：]/.test(c)) || phrase.length >= 84) {
-          if (/[\p{L}\p{N}]/u.test(phrase)) yield phrase.trim()
-          phrase = ''
-          signal.throwIfAborted()
-        }
+      if (phrase.length >= 84 && prefixes.some((prefix) => phrase.endsWith(prefix))) continue
+      if (/[。！？!?；\n]/.test(c) || (phrase.length >= 12 && /[,，、：]/.test(c)) || phrase.length >= 84) {
+        if (/[\p{L}\p{N}]/u.test(phrase)) yield phrase.trim()
+        phrase = ''
+        signal.throwIfAborted()
       }
     }
   }
+
   signal.throwIfAborted()
-  if (!finished) throw new PerceptionError('模型流意外结束。')
   if (!thinking && /[\p{L}\p{N}]/u.test(phrase)) yield phrase.trim()
 }

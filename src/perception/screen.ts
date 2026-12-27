@@ -95,8 +95,8 @@ async function sources(kind: 'picker' | 'window' | 'screen', width: number) {
 }
 
 /** Only call in response to the user's explicit "choose a screen" gesture. */
-export async function listSources(): Promise<Source[]> {
-  const images = await sources('picker', 288)
+export async function listSources(enumerate = sources): Promise<Source[]> {
+  const images = await enumerate('picker', 288)
   return images
     .filter((s) => s.name.trim() && !s.thumbnail.isEmpty())
     .map((s) => ({
@@ -113,10 +113,10 @@ export function fromImage(image: NativeImage): Frame {
   }
 }
 
-export async function capture(sourceId: string): Promise<Frame> {
+export async function capture(sourceId: string, enumerate = sources): Promise<Frame> {
   if (!/^(window|screen):/.test(sourceId)) throw new ScreenError('请重新选择共享画面。')
   const kind = sourceId.startsWith('screen:') ? 'screen' : 'window'
-  const image = (await sources(kind, 896)).find((s) => s.id === sourceId)?.thumbnail
+  const image = (await enumerate(kind, 896)).find((s) => s.id === sourceId)?.thumbnail
   // Never fall back to the first window / entire display if a chosen window disappears.
   if (!image || image.isEmpty()) throw new ScreenError('共享画面不可用，请恢复原窗口或重新选择。')
   return fromImage(image)

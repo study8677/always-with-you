@@ -471,7 +471,9 @@ export class Runtime {
     const input: ChatInput = { action: turn.action, text, name, style, recent, memories, scene }
     if (!localReply) {
       const conflicts =
-        past && recentEvents.filter((e) => instantReply({ ...input, scene: e.scene })).length > 1
+        past &&
+        this.events.filter((e) => this.now() - e.at < eventTTL && instantReply({ ...input, scene: e.scene }))
+          .length > 1
       localReply = conflicts ? '你说的是刚结束的那局，还是前一局？' : instantReply(input)
       if (localReply)
         this.log('EVIDENCE_REPLY', {

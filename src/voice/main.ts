@@ -1,8 +1,10 @@
+import { readJsonBounded, ReflectionGuard } from '../response'
+import { isLocal } from '../url'
 import { spawn } from 'node:child_process'
-import { accessSync, constants, existsSync } from 'node:fs'
+import { accessSync, constants, statSync } from 'node:fs'
 import { devNull, homedir } from 'node:os'
-import { delimiter, join } from 'node:path'
-import { maxWavBytes } from './vad'
+import { delimiter, join, isAbsolute } from 'node:path'
+import { maxWavBytes, rate } from './vad'
 
 export interface TranscribeOptions {
   mode?: 'local' | 'cloud'
@@ -11,6 +13,15 @@ export interface TranscribeOptions {
   model?: string
 }
 
+function fileReady(file: string, mode: number) {
+  if (!isAbsolute(file)) return false
+  try {
+    accessSync(file, mode)
+    return statSync(file).isFile()
+  } catch {
+    return false
+  }
+}
 function localTools() {
   const home = homedir()
   const data =
@@ -26,17 +37,12 @@ function localTools() {
   const paths = process.env.AWY_WHISPER_CLI
     ? [process.env.AWY_WHISPER_CLI]
     : [...(process.env.PATH || '').split(delimiter), '/opt/homebrew/bin', '/usr/local/bin']
-        .filter(Boolean)
+        .filter(isAbsolute)
         .map((dir) => join(dir, cli))
-  const bin = paths.find((file) => {
-    try {
-      accessSync(file, constants.X_OK)
-      return true
-    } catch {
-      return false
-    }
-  })
-  return bin && existsSync(model) && existsSync(vad) ? { bin, model, vad } : null
+  const bin = paths.find((path) => fileReady(path, constants.X_OK))
+  return bin && fileReady(model, constants.R_OK) && fileReady(vad, constants.R_OK)
+    ? { bin, model, vad }
+    : null
 }
 
 export function localVoiceReady(): boolean {
@@ -76,23 +82,48 @@ function local(wav: Uint8Array, signal: AbortSignal): Promise<string> {
   ]
   return new Promise((resolve, reject) => {
     // Use stdin. No temp files, shell interpolation, or audio logs.
-    const cli = spawn(tools.bin, args, { signal, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] })
+    const env: NodeJS.ProcessEnv = {}
+    for (const key of [
+      'SystemRoot',
+      'HOME',
+      'USERPROFILE',
+      'LANG',
+      'TMP',
+      'TEMP',
+      'TMPDIR',
+      'LOCALAPPDATA',
+      'APPDATA',
+    ])
+      if (process.env[key]) env[key] = process.env[key]
+    const cli = spawn(tools.bin, args, {
+      env,
+      signal,
+      killSignal: 'SIGKILL',
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'ignore'],
+    })
     const failed = () => reject(signal.reason || new Error('本地语音识别失败，请检查 whisper-cli 和模型。'))
     cli.on('error', failed)
     cli.stdin.on('error', failed)
-    let result = ''
-    cli.stdout.setEncoding('utf8')
-    cli.stdout.on('data', (chunk) => {
-      result += chunk
+    cli.stdout.on('error', failed)
+    const chunks: Buffer[] = []
+    let size = 0
+    cli.stdout.on('data', (chunk: Buffer) => {
+      size += chunk.length
+      if (size > 65536) {
+        cli.kill('SIGKILL')
+        return failed()
+      }
+      chunks.push(chunk)
     })
-    cli.on('close', (code) => (code === 0 ? resolve(result) : failed()))
+    cli.on('close', (code) => (code === 0 ? resolve(Buffer.concat(chunks).toString()) : failed()))
     cli.stdin.end(wav)
   })
 }
 
 async function remote(wav: Uint8Array, options: TranscribeOptions, signal: AbortSignal): Promise<string> {
   const base = new URL(options.baseUrl || 'https://api.openai.com/v1')
-  const localHost = ['127.0.0.1', '[::1]', 'localhost'].includes(base.hostname)
+  const localHost = isLocal(base)
   if (
     (base.protocol !== 'https:' && !(localHost && base.protocol === 'http:')) ||
     base.search ||
@@ -125,12 +156,35 @@ async function remote(wav: Uint8Array, options: TranscribeOptions, signal: Abort
   }
   // JSON parser errors can contain excerpts of the response. Do not forward
   // those, or a credential echoed by a proxy, to the UI or conversation.
-  const json = (await response.json().catch(() => null)) as { text?: unknown } | null
+  const json = await readJsonBounded<{ text?: unknown }>(response, signal).catch(() => null)
   signal.throwIfAborted()
-  if (typeof json?.text !== 'string' || (apiKey && json.text.includes(apiKey))) {
+  try {
+    if (typeof json?.text !== 'string') throw Error()
+    new ReflectionGuard([apiKey ?? '']).push(json.text)
+    return json.text
+  } catch {
     throw new Error('语音识别服务未返回有效文字。')
   }
-  return json.text
+}
+
+export function validWav(wav: Uint8Array) {
+  if (!(wav instanceof Uint8Array) || wav.length <= 44 || wav.length > maxWavBytes || wav.length % 2)
+    return false
+  const b = Buffer.from(wav.buffer, wav.byteOffset, 44)
+  return (
+    b.toString('latin1', 0, 4) === 'RIFF' &&
+    b.readUInt32LE(4) === wav.length - 8 &&
+    b.toString('latin1', 8, 16) === 'WAVEfmt ' &&
+    b.readUInt32LE(16) === 16 &&
+    b.readUInt16LE(20) === 1 &&
+    b.readUInt16LE(22) === 1 &&
+    b.readUInt32LE(24) === rate &&
+    b.readUInt32LE(28) === rate * 2 &&
+    b.readUInt16LE(32) === 2 &&
+    b.readUInt16LE(34) === 16 &&
+    b.toString('latin1', 36, 40) === 'data' &&
+    b.readUInt32LE(40) === wav.length - 44
+  )
 }
 
 export async function transcribe(
@@ -139,13 +193,7 @@ export async function transcribe(
   signal?: AbortSignal,
 ): Promise<string> {
   signal?.throwIfAborted()
-  if (
-    !(wav instanceof Uint8Array) ||
-    wav.length < 44 ||
-    wav.length > maxWavBytes ||
-    Buffer.from(wav.subarray(0, 4)).toString() !== 'RIFF' ||
-    Buffer.from(wav.subarray(8, 12)).toString() !== 'WAVE'
-  ) {
+  if (!validWav(wav)) {
     throw new Error('录音格式或时长无效。')
   }
   const timeout = AbortSignal.timeout(options.mode === 'cloud' ? 20_000 : 30_000)
