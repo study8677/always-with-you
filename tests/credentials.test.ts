@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { credentialStore } from '../src/credentials'
+import {
+  hasSavedKeys,
+  savePreferences,
+  serialize,
+  unlock,
+  type SavedKeys,
+  credentialStore,
+} from '../src/credentials'
+import { defaults } from '../src/shared'
+import { mask } from '../src/settings'
 
 const url = 'https://service.example/v1'
 const sample = 'synthetic-fixture-only'
@@ -139,4 +148,46 @@ test('轮换提示会重新解密，原生错误和私密字段不会出现在�
     [sample, url, cipher].every((secret) => !String(error).includes(secret)) && !error.cause
   await assert.rejects(sealKey(sample, url), redacted)
   await assert.rejects(openKey(cipher, url), redacted)
+})
+
+test('rotate and verify each credential before committing one endpoint-bound update', async () => {
+  const store = fixture()
+  const config = {
+    ...defaults,
+    apiKey: sample,
+    routes: { vision: { baseUrl: url, apiKey: 'synthetic-route' } },
+  }
+  const saved = await serialize(config, true, store.sealKey)
+  assert(!JSON.stringify(saved).includes('synthetic'))
+  assert(hasSavedKeys(saved))
+  const decrypt = store.provider.decryptStringAsync
+  store.provider.decryptStringAsync = async (b) => ({ ...(await decrypt(b)), shouldReEncrypt: true })
+  const updates: SavedKeys[] = []
+  assert.deepEqual(await unlock(mask(config), saved, (k) => updates.push(k), store.openKey), config)
+  assert.equal(updates.length, 1)
+  assert.notEqual(updates[0].encryptedKey, saved.encryptedKey)
+  assert.notEqual(updates[0].encryptedRoutes?.vision, saved.encryptedRoutes.vision)
+  assert.equal(store.count.seal, 4)
+  store.provider.decryptStringAsync = decrypt
+  assert.deepEqual(await unlock(mask(config), updates[0], undefined, store.openKey), config)
+  const routeOnly = { encryptedRoutes: saved.encryptedRoutes }
+  assert(hasSavedKeys(routeOnly))
+  assert.deepEqual(await unlock(mask(config), routeOnly, undefined, store.openKey), { ...config, apiKey: '' })
+})
+test('locked preferences preserve all encrypted handles until explicit removal', async () => {
+  const store = fixture()
+  const saved = await serialize(
+    { ...defaults, apiKey: sample, routes: { tts: { baseUrl: url, apiKey: sample } } },
+    true,
+    store.sealKey,
+  )
+  store.provider.isAsyncEncryptionAvailable = async () => false
+  const locked = { ...defaults, sound: false, routes: saved.routes }
+  await assert.rejects(unlock(locked, saved, undefined, store.openKey))
+  const next = await savePreferences(locked, saved)
+  assert.equal(next.encryptedKey, saved.encryptedKey)
+  assert.deepEqual(next.encryptedRoutes, saved.encryptedRoutes)
+  assert(!next.sound)
+  assert(!hasSavedKeys(await savePreferences(locked, next, false)))
+  assert(!hasSavedKeys(await savePreferences(locked, next, undefined, true)))
 })

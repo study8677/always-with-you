@@ -1,9 +1,17 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import {
+  complete,
+  PerceptionError,
+  chatMessages,
+  endpoint,
+  parseScene,
+  sentences,
+} from '../src/perception/model'
+import { boundedBytes, readJsonBounded, ReflectionGuard } from '../src/response'
 import type { ChatInput, Metric } from '../src/shared'
 import { Perception } from '../src/perception'
 import { difference, ScreenError } from '../src/perception/screen'
-import { chatMessages, endpoint, parseScene, sentences } from '../src/perception/model'
 
 const cfg = {
   baseUrl: 'http://127.0.0.1:11434/v1',
@@ -345,4 +353,154 @@ test('discarded frames cannot cross a source switch or trigger extra requests on
   vision.drop()
   assert.deepEqual(seen, ['new'])
   assert.equal(await vision.stillCurrent('old', signal), false)
+})
+
+const sse = (content: string) => 'data: ' + JSON.stringify({ choices: [{ delta: { content } }] }) + '\n'
+test('chat reflection is rejected before any phrase, even across markup, punctuation and length boundaries', async (t) => {
+  let data = ''
+  t.mock.method(globalThis, 'fetch', async () => new Response(data))
+  for (const apiKey of ['sk-proj-' + 'a'.repeat(156), 'first#*key,123!456', 'sample-key!']) {
+    data =
+      apiKey
+        .match(/.{1,4}/g)!
+        .map(sse)
+        .join('') + 'data: [DONE]'
+    const output: string[] = []
+    await assert.rejects(
+      async () => {
+        for await (const line of new Perception({ ...cfg, apiKey }, () => {}).chat(input, signal))
+          output.push(line)
+      },
+      (e: Error) => e instanceof PerceptionError && !e.message.includes(apiKey),
+    )
+    assert.deepEqual(output, [])
+  }
+  const guard = new ReflectionGuard(['abcde'])
+  assert.equal(guard.push('okab'), 'ok')
+  assert.equal(guard.push('zabc'), 'abz')
+  assert.equal(guard.finish(), 'abc')
+})
+test('a long credential reflected only by its last 24 characters is blocked across chunks', () => {
+  const key = 'synthetic-prefix-' + 'abcdefghijklmnopqrstuvwx'
+  const guard = new ReflectionGuard([key])
+  assert.equal(guard.push('masked: ' + key.slice(-24, -5)), 'masked: ')
+  assert.throws(() => guard.push(key.slice(-5)), /异常内容/)
+})
+
+test('vision rejects credentials unescaped by scene parsing before caching the scene', async (t) => {
+  const apiKey = 'fixture"with\\escapes'
+  const vision = new Perception(
+    { ...cfg, apiKey },
+    () => {},
+    async () => ({ pixels: Uint8Array.of(1, 2, 3, 255), jpg: () => 'synthetic' }),
+  )
+  let content = ''
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ choices: [{ message: { content } }] }))
+  for (const field of ['app', 'summary', 'event']) {
+    content = JSON.stringify({ ...scene, [field]: apiKey })
+    assert(!content.includes(apiKey))
+    await assert.rejects(vision.observe('a', signal), /模型响应异常/)
+    assert.equal(await vision.stillCurrent('a', signal), false)
+  }
+  content = JSON.stringify(scene)
+  assert.equal((await vision.observe('a', signal)).scene?.summary, scene.summary)
+})
+
+test('SSE flushes final records, protects split reasoning at the phrase limit, and caps cumulative comments', async () => {
+  const collect = async (text: string) => {
+    const lines: string[] = []
+    for await (const line of sentences(new Response(text), {}, signal)) lines.push(line)
+    return lines.join('')
+  }
+  assert.equal(await collect(sse('嗯') + 'data: [DONE]'), '嗯')
+  assert.equal(await collect('data: {"choices":[{"delta":{"content":"好"},"finish_reason":"stop"}]}'), '好')
+  for (let n = 78; n < 86; n++) {
+    const intro = '哈'.repeat(n)
+    assert.equal(
+      await collect(sse(intro + '<thi') + sse('nk>secret。</thi') + sse('nk>好。') + 'data: [DONE]'),
+      intro + '好。',
+    )
+  }
+  await assert.rejects(collect(': ping\n'.repeat(300000) + 'data: [DONE]'), PerceptionError)
+  await assert.rejects(collect('data: ' + 'x'.repeat(512001)), PerceptionError)
+})
+test('JSON limits count UTF-8 bytes, cancel overflowing streams and redact malformed bodies', async (t) => {
+  let cancelled = 0
+  const body = new ReadableStream({
+    pull(c) {
+      c.enqueue(Buffer.alloc(600000))
+    },
+    cancel() {
+      cancelled++
+    },
+  })
+  await assert.rejects(readJsonBounded(new Response(body), signal), /过长/)
+  assert.equal(cancelled, 1)
+  await assert.rejects(readJsonBounded(new Response('private-body'), signal), {
+    message: '服务响应格式异常。',
+  })
+  const ctrl = new AbortController()
+  const it = boundedBytes(
+    new Response(
+      new ReadableStream({
+        cancel() {
+          cancelled++
+        },
+      }),
+    ),
+    10,
+    ctrl.signal,
+  )
+  const read = it.next()
+  ctrl.abort()
+  await assert.rejects(read, { name: 'AbortError' })
+  assert.equal(cancelled, 2)
+  t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({
+      padding: '中'.repeat(340000),
+      choices: [{ message: { content: JSON.stringify(scene) } }],
+    }),
+  )
+  const vision = new Perception(
+    cfg,
+    () => {},
+    async () => ({ pixels: Uint8Array.of(1), jpg: () => '' }),
+  )
+  await assert.rejects(vision.observe('a', signal), /模型响应异常/)
+})
+test('routed GPT and reasoning models use the completion budget without temperature', async (t) => {
+  let payload: Record<string, unknown> = {}
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    payload = JSON.parse(String(init.body))
+    return new Response()
+  })
+  for (const chatModel of ['openai/gpt-5.4-mini', 'o4-mini', 'o1', 'openai/o3', 'gpt-6']) {
+    await complete({ ...cfg, chatModel }, signal, 'chat', [])
+    assert.equal(payload.max_completion_tokens, 160)
+    assert(!('temperature' in payload || 'max_tokens' in payload))
+  }
+  await complete(cfg, signal, 'chat', [])
+  assert.equal(payload.max_tokens, 160)
+})
+test('old recognition cleanup cannot drop the next pin and pre-aborted checks never capture', async (t) => {
+  const calls: string[] = []
+  const vision = new Perception(
+    cfg,
+    () => {},
+    async (id) => {
+      calls.push(id)
+      return { pixels: Uint8Array.of(1, 2, 3, 4), jpg: () => id }
+    },
+  )
+  t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ choices: [{ message: { content: JSON.stringify(scene) } }] }),
+  )
+  const old = vision.pin('first')
+  const current = vision.pin('next')
+  t.after(() => vision.drop())
+  vision.drop(old)
+  await vision.observe('next', signal, true)
+  assert(!current.signal.aborted)
+  assert.equal(await vision.stillCurrent('next', AbortSignal.abort()), false)
+  assert.deepEqual(calls, ['first', 'next'])
 })

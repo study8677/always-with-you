@@ -1,8 +1,10 @@
+import { readdirSync, statSync, writeFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { appendLog, openWithRecovery, writePrivateJson } from '../src/storage'
 import type { ChatInput, Prefs, Scene } from '../src/shared'
 import { Runtime, type RuntimeHooks } from '../src/runtime'
 import { MemoryStore } from '../src/runtime/memory'
@@ -767,4 +769,102 @@ test('a delayed spontaneous remark is skipped when the screen has already change
   assert.equal(runtime.snapshot().lines.length, 0)
   await runtime.message('还在吗')
   assert.equal(audio.length, 2)
+})
+
+test('lost sharing clears conflicting events before the reply and casual remarks do not recapture', async (t) => {
+  let captures = 0
+  const { runtime, frame, calls, audio, at } = fixture({
+    freshScene: async () => {
+      captures++
+      runtime.clearScene(true)
+      throw Error('lost')
+    },
+  })
+  t.after(() => runtime.close())
+  await runtime.message('刚才我有点累')
+  await runtime.message('这个想法挺好')
+  assert.equal(captures, 0)
+  at(100)
+  await runtime.onScene(frame())
+  at(200)
+  await runtime.onScene(frame({ event: '败北' }))
+  await runtime.message('刚才那局赢了吗')
+  assert.equal(captures, 1)
+  assert.equal(calls.length, 3)
+  assert.equal(calls.at(-1)?.scene, undefined)
+  assert.deepEqual(audio, ['第一句。', '第二句。'])
+})
+test('Traditional Chinese sensitivity, opt-out and questions do not become preferences', (t) => {
+  const store = new MemoryStore(':memory:')
+  t.after(() => store.close())
+  for (const text of [
+    '我喜愛的密碼別保存',
+    '我喜愛的銀行卡',
+    '我喜愛的驗證碼',
+    '我喜愛的手機號',
+    '我喜愛的密鑰',
+    '我喜愛星空，別記',
+    '我喜愛藍色嗎',
+    '我喜愛什麼',
+  ])
+    assert(!store.remember(text, 1), text)
+  assert.deepEqual(store.list(), [])
+  assert(store.remember('我喜愛讀書', 2))
+})
+test('private files, log rotation, SQLite recovery and rollback retain the original evidence', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'awy-persistence-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, 'memory.sqlite')
+  const log = join(dir, 'events.log')
+  const settings = join(dir, 'settings.json')
+  writeFileSync(file, 'synthetic damaged database')
+  writeFileSync(log, 'a'.repeat(1000001))
+  appendLog(log, 'first')
+  appendLog(log, 'second')
+  writePrivateJson(settings, { sound: false })
+  assert.deepEqual(
+    readFileSync(log, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line).event),
+    ['first', 'second'],
+  )
+  let notices = 0
+  const store = openWithRecovery(
+    file,
+    (p) => new MemoryStore(p),
+    () => notices++,
+  )
+  t.after(() => store.close())
+  assert.equal(notices, 1)
+  assert.deepEqual(store.list(), [])
+  const backup = join(
+    dir,
+    readdirSync(dir).find((path) => path.includes('.corrupt-'))!,
+  )
+  assert.equal(readFileSync(backup, 'utf8'), 'synthetic damaged database')
+  if (process.platform !== 'win32')
+    for (const path of [file, backup, settings, log, log + '.previous'])
+      assert.equal(statSync(path).mode & 0o777, 0o600)
+  const db = new DatabaseSync(file)
+  try {
+    db.exec(
+      "CREATE TRIGGER forced BEFORE INSERT ON memories BEGIN SELECT RAISE(ROLLBACK, 'original failure'); END;",
+    )
+  } finally {
+    db.close()
+  }
+  assert.throws(() => store.remember('我喜欢星空', 1), /original failure/)
+  assert.throws(
+    () =>
+      openWithRecovery(
+        file,
+        () => {
+          throw Error('busy')
+        },
+        () => assert.fail(),
+      ),
+    /busy/,
+  )
+  assert.equal(readdirSync(dir).filter((name) => name.includes('corrupt')).length, 1)
 })

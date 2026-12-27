@@ -1,13 +1,22 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { defaults } from '../src/shared'
-import { destination, mask, updateSettings } from '../src/settings'
-import { serialize } from '../src/credentials'
-import { realtimePcm } from '../src/voice/vad'
-import { instantReply } from '../src/perception/grounding'
-import { LiveVoice } from '../src/voice/live'
 import { WebSocketServer } from 'ws'
 import { once } from 'node:events'
+import { assertAction, assertSender, audioOnly } from '../src/ipc'
+import {
+  destinations,
+  isLocal,
+  missingRoutes,
+  sameRoutes,
+  destination,
+  mask,
+  updateSettings,
+} from '../src/settings'
+import { encodeWav, realtimePcm } from '../src/voice/vad'
+import { defaults } from '../src/shared'
+import { serialize } from '../src/credentials'
+import { instantReply } from '../src/perception/grounding'
+import { LiveVoice } from '../src/voice/live'
 
 test('distinct credentials never cross an address change, IPC or the session-only settings file', async () => {
   const apiKey = 'main-credential'
@@ -103,4 +112,122 @@ test('realtime handshake probe is silent and does not allow server-controlled tu
   const unsafe = new LiveVoice(cfg, () => {})
   await assert.rejects(unsafe.connected(), /自动发言/)
   assert.equal(count, 2)
+})
+
+test('only the exact main frame and explicit single audio requests pass', () => {
+  const web = { mainFrame: {} }
+  assertSender({ sender: web, senderFrame: web.mainFrame }, web)
+  for (const event of [
+    { sender: web, senderFrame: null },
+    { sender: web, senderFrame: {} },
+    { sender: {}, senderFrame: web.mainFrame },
+  ])
+    assert.throws(() => assertSender(event, web))
+  assert(audioOnly(['audio']))
+  for (const value of [undefined, null, [], 'audio', ['video'], ['audio', 'video'], ['audio', 'audio']])
+    assert(!audioOnly(value))
+})
+
+test('IPC requires a known action and bounded, correctly typed fields', () => {
+  const yes = [
+    ...'start pause resume end interrupt speech hide refresh micFailed privacy restoreFrequency quiet cancelProbe'
+      .split(' ')
+      .map((type) => ({ type })),
+    { type: 'samples', bytes: new Uint8Array(960) },
+    { type: 'wav', wav: encodeWav([]) },
+    { type: 'submit', text: '你好' },
+    { type: 'forget', text: '1' },
+    { type: 'panel', active: false },
+    { type: 'playing', seq: 2, active: true },
+    { type: 'source' },
+    { type: 'source', id: 'window:2:0' },
+    { type: 'probe', patch: { mic: false }, voice: true },
+    { type: 'settings', patch: {}, saveKey: false },
+  ]
+  for (const value of yes) assertAction(value, defaults)
+  for (const value of [
+    null,
+    [],
+    {},
+    new Date(),
+    { type: 'other' },
+    { type: 'start', extra: 1 },
+    { type: 'samples', bytes: { length: 2 } },
+    { type: 'samples', bytes: new Uint8Array(3) },
+    { type: 'samples', bytes: new Uint8Array(48002) },
+    { type: 'wav', wav: new Uint8Array(12) },
+    { type: 'wav', wav: new Uint8Array(32044) },
+    { type: 'wav', wav: new Uint8Array(1000000) },
+    { type: 'submit', text: 1 },
+    { type: 'submit', text: 'x'.repeat(2001) },
+    { type: 'forget', text: {} },
+    { type: 'source', id: 1 },
+    { type: 'source', id: 'invalid' },
+    { type: 'playing', active: true, seq: -1 },
+    { type: 'playing', active: false, seq: 1.2 },
+    { type: 'panel', active: 1 },
+    { type: 'probe', patch: [], voice: true },
+    { type: 'probe', patch: {}, voice: {} },
+    { type: 'settings', patch: {}, saveKey: 1 },
+    { type: 'settings', patch: { routes: null } },
+  ])
+    assert.throws(() => assertAction(value, defaults))
+})
+test('reject malformed settings, prototype keys and excessive model, URL and voice lengths', () => {
+  const baseUrl = 'https://test.invalid'
+  for (const patch of [
+    null,
+    [],
+    new Date(),
+    { unknown: 1 },
+    { routes: null },
+    { routes: [] },
+    { routes: { other: {} } },
+    JSON.parse('{"__proto__":{}}'),
+    JSON.parse('{"routes":{"__proto__":{}}}'),
+    ...[
+      null,
+      false,
+      [],
+      { baseUrl: 123 },
+      { baseUrl, apiKey: 42 },
+      { baseUrl, apiKey: 'bad key' },
+      { baseUrl: baseUrl + 'a'.repeat(500) },
+    ].map((vision) => ({ routes: { vision } })),
+    { baseUrl: baseUrl + 'a'.repeat(500) },
+    { name: '' },
+    { provider: 'bad' },
+    { mic: 'yes' },
+    { apiKey: 'bad key' },
+    { chatModel: '' },
+    { apiKey: 'fixture-credential', style: 'fixture-credential' },
+    ...['chatModel', 'visionModel', 'asrModel', 'voice', 'ttsVoice', 'streamModel', 'realtimeVoice'].map(
+      (k) => ({ [k]: 'x'.repeat(121) }),
+    ),
+  ])
+    assert.throws(
+      () => updateSettings(defaults, patch as never),
+      (e) => !(e instanceof TypeError),
+    )
+})
+test('route diff follows effective keys and destinations, including Linux session-only connections', () => {
+  for (const host of ['localhost', '127.0.0.1', '[::1]']) assert(isLocal('http://' + host))
+  assert(!isLocal('https://localhost.invalid'))
+  const vision = { baseUrl: 'https://other.invalid', apiKey: 'fake' }
+  const cfg = updateSettings(defaults, { routes: { vision } })
+  assert(sameRoutes(cfg.routes, updateSettings(cfg, mask(cfg)).routes))
+  assert(!sameRoutes(cfg.routes, {}))
+  assert(!sameRoutes(cfg.routes, { vision: { ...vision, apiKey: 'new' } }))
+  assert.deepEqual(
+    missingRoutes(
+      { vision: { baseUrl: ' ', apiKey: 'key' }, tts: { baseUrl: 'url' }, asr: { baseUrl: 'url' } },
+      ['tts'],
+    ),
+    ['视觉', '转录'],
+  )
+  assert.match(destinations(defaults), /语音片段/)
+  assert.match(destinations({ ...cfg, cloudAsr: false }), /共享画面 → other.invalid.*本机/)
+  assert.match(destinations({ ...cfg, voiceMode: 'native', ttsMode: 'api' }), /场景摘要.*朗读文字/)
+  assert.match(destinations(updateSettings(cfg, { provider: 'codex' })), /本机转写/)
+  assert.match(destinations({ ...cfg, provider: 'codex', mic: false }), /仅打字/)
 })

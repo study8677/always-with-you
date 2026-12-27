@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { groundedReply, instantReply } from '../src/perception/grounding'
+import { needsEyes, groundedReply, instantReply } from '../src/perception/grounding'
 import { defaults, type ChatInput } from '../src/shared'
 import { updateSettings } from '../src/settings'
+
 const ask: ChatInput = {
   action: 'RESPOND',
   text: '你看见刚才的结果了吗？',
@@ -55,4 +56,24 @@ test('named games need an explicit outcome and consistent score before answering
   assert.equal(answer('失败，我方6:6对手'), undefined)
   assert.equal(answer('预测胜利，我方8:3对手'), undefined)
   assert.equal(answer('获胜，我方8:3对手', '对手获胜'), undefined)
+})
+
+test('casual remarks stay off the vision endpoint and ambiguous results cannot override chat', () => {
+  for (const text of [
+    '刚才我有点累',
+    '这个想法不错',
+    '这是我喜欢的歌',
+    '如果这把赢了呢？',
+    '今天考试结果怎么样？',
+    '昨天那局赢了吗',
+  ]) {
+    assert.equal(needsEyes(text), false, text)
+    assert.equal(groundedReply({ ...ask, text, scene: undefined }, '嗯'), undefined)
+  }
+  for (const text of ['这是什么', '这个界面', '刚才那局', '刚才怎么了', '这是哪里？']) assert(needsEyes(text))
+  for (const text of ['如果这把赢了吗', '假如输了吗', '赢了吗，分析原因', '考试结果怎么样？'])
+    assert.equal(groundedReply({ ...ask, text }, '嗯'), undefined)
+  for (const event of ['对方胜利', '敌方失败', '尚未胜利', '可能获胜', '没有赢', '预测胜利'])
+    assert.equal(groundedReply({ ...ask, scene: { ...ask.scene!, event } }, '嗯'), undefined)
+  assert.equal(groundedReply({ ...ask, scene: { ...ask.scene!, event: '胜利' } }, '这局赢了！'), '这局赢了！')
 })

@@ -1,14 +1,14 @@
+import { writeFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import childProcess, { execFileSync } from 'node:child_process'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { createServer, type RequestListener } from 'node:http'
 import { once } from 'node:events'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
-import { transcribe } from '../src/voice/main'
+import { encodeWav, rate, samplesPerFrame, SpeechGate, realtimePcm } from '../src/voice/vad'
+import { localVoiceReady, validWav, transcribe } from '../src/voice/main'
 import { Microphone, Speaker } from '../src/voice/renderer'
-import { encodeWav, rate, samplesPerFrame, SpeechGate } from '../src/voice/vad'
 
 // The synthetic voiced frames contain a fundamental and a harmonic. Flat
 // nonzero buffers represent DC offset, not someone talking.
@@ -441,4 +441,87 @@ test('ASR rejects stale text even when HTTP response headers have arrived', asyn
   await started
   controller.abort()
   await assert.rejects(pending, { name: 'AbortError' })
+})
+
+test('empty VAD frames are ignored and odd PCM resampling emits only complete samples', () => {
+  const levels: number[] = []
+  const gate = new SpeechGate({ onStart() {}, onEnd() {}, onLevel: (l) => levels.push(l) })
+  for (let i = 0; i < 4; i++) gate.accept(new Float32Array())
+  assert.deepEqual(levels, [])
+  for (let i = 0; i < 4; i++) gate.accept(frame(0.001))
+  assert(Number.isFinite(levels[0]))
+  for (const n of [0, 1, 3, 19, 319])
+    assert.equal(realtimePcm(new Float32Array(n)).length, 2 * Math.floor(n * 1.5))
+})
+test('native recognizer only accepts the canonical mono 16k PCM header', async () => {
+  assert(validWav(recording))
+  for (const offset of [0, 4, 8, 12, 16, 20, 22, 24, 28, 32, 34, 36, 40]) {
+    const bad = recording.slice()
+    bad[offset] ^= 1
+    await assert.rejects(transcribe(bad), /录音格式/)
+  }
+})
+test('ASR rejects oversized JSON even when transcript is valid', async (t) => {
+  const baseUrl = await asrService(t, (_req, res) =>
+    res.end(JSON.stringify({ text: 'OK', padding: 'x'.repeat(1000000) })),
+  )
+  await assert.rejects(transcribe(recording, { mode: 'cloud', baseUrl }), /有效文字/)
+})
+test('local Whisper validates absolute files, strips environment, bounds stdout and kills on abort', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'awy-voice-'))
+  const model = join(dir, 'model')
+  const cli = join(dir, 'cli.cjs')
+  writeFileSync(model, 'synthetic')
+  const env = {
+    AWY_WHISPER_MODEL: model,
+    AWY_WHISPER_VAD: model,
+    AWY_WHISPER_CLI: dir,
+    AWY_TEST_PRIVATE: 'fixture',
+  }
+  for (const [key, value] of Object.entries(env)) {
+    const old = process.env[key]
+    t.after(() => {
+      if (old === undefined) delete process.env[key]
+      else process.env[key] = old
+    })
+    process.env[key] = value
+  }
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  assert(!localVoiceReady())
+  process.env.AWY_WHISPER_CLI = './relative'
+  await assert.rejects(transcribe(recording), /未就绪/)
+  process.env.AWY_WHISPER_CLI = cli
+  const spawn = childProcess.spawn
+  let child!: childProcess.ChildProcess
+  t.mock.method(childProcess, 'spawn', (bin: string, args: string[], opts: childProcess.SpawnOptions) => {
+    assert.equal(bin, cli)
+    assert.equal(opts.killSignal, 'SIGKILL')
+    assert(!opts.env?.AWY_TEST_PRIVATE)
+    return (child =
+      process.platform === 'win32' ? spawn(process.execPath, [cli, ...args], opts) : spawn(bin, args, opts))
+  })
+  const script = (body: string) =>
+    writeFileSync(
+      cli,
+      '#!' + process.execPath + '\nprocess.stdin.resume();process.stdin.on("end",()=>{' + body + '})',
+      { mode: 0o700 },
+    )
+  script('if(process.env.AWY_TEST_PRIVATE)process.exit(2);process.stdout.write("  测试  通过  ")')
+  process.env.AWY_WHISPER_MODEL = dir
+  assert(!localVoiceReady())
+  process.env.AWY_WHISPER_MODEL = model
+  assert(localVoiceReady())
+  assert.equal(await transcribe(recording), '测试 通过')
+  script('process.stdout.write("x".repeat(65537))')
+  await assert.rejects(transcribe(recording), /识别失败/)
+  if (child.exitCode === null && child.signalCode === null) await once(child, 'close')
+  script('process.on("SIGTERM",()=>{});process.stdout.write("ready");setInterval(()=>{},1000)')
+  const ctl = new AbortController()
+  const pending = transcribe(recording, {}, ctl.signal)
+  await once(child.stdout!, 'data')
+  const closed = new Promise<void>((resolve) => child.once('close', () => resolve()))
+  ctl.abort()
+  await assert.rejects(pending, { name: 'AbortError' })
+  await closed
+  if (process.platform !== 'win32') assert.equal(child.signalCode, 'SIGKILL')
 })

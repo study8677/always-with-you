@@ -1,6 +1,7 @@
+import type { DesktopCapturerSource } from 'electron'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readSources, ScreenError } from '../src/perception/screen'
+import { capture, listSources, difference, readSources, ScreenError } from '../src/perception/screen'
 
 const failure = async () => {
   throw Error('private native error')
@@ -75,4 +76,40 @@ test('a native enumeration failure with granted access offers retry without send
     assert.doesNotMatch(error.message, /macOS|录屏|private native error/)
     return true
   })
+})
+
+test('synthetic preview reads only the chosen source, sizes JPEG lazily and never falls back', async () => {
+  const sizes: unknown[] = []
+  const image = (width: number, height: number, empty = false) => ({
+    isEmpty: () => empty,
+    getSize: () => ({ width, height }),
+    resize(size: unknown) {
+      sizes.push(size)
+      return this
+    },
+    toJPEG: (q: number) => Buffer.from([q]),
+    toBitmap: () => Buffer.alloc(32 * 18 * 4),
+  })
+  const items = [
+    { id: 'screen:1', name: 'fixture', thumbnail: image(100, 100) },
+    { id: 'window:2', name: 'fixture', thumbnail: image(910, 1024) },
+    { id: 'window:3', name: 'fixture', thumbnail: image(1000, 200, true) },
+    { id: 'window:4', name: ' ', thumbnail: image(1, 1) },
+  ] as unknown as DesktopCapturerSource[]
+  const calls: string[] = []
+  const enumerate = async (k: string, width: number) => {
+    calls.push(k + width)
+    return items
+  }
+  assert.equal((await listSources(enumerate)).length, 2)
+  const frame = await capture('window:2', enumerate)
+  assert.equal(frame.pixels.length, 32 * 18 * 4)
+  assert.deepEqual(sizes, [{ height: 288 }, { width: 32, height: 18 }])
+  assert.equal(frame.jpg(), 'data:image/jpeg;base64,TA==')
+  assert.deepEqual(sizes.at(-1), { height: 896 })
+  await capture('screen:1', enumerate)
+  for (const id of ['invalid', 'window:3', 'window:5'])
+    await assert.rejects(capture(id, enumerate), ScreenError)
+  assert.deepEqual(calls, ['picker288', 'window896', 'screen896', 'window896', 'window896'])
+  assert.equal(difference(new Uint8Array(), new Uint8Array()), 1)
 })
