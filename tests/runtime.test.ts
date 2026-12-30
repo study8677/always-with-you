@@ -768,3 +768,18 @@ test('a delayed spontaneous remark is skipped when the screen has already change
   await runtime.message('还在吗')
   assert.equal(audio.length, 2)
 })
+
+test('a direct result question ending in 么 requests a fresh scene in an active session', async (t) => {
+  let looks = 0
+  const { runtime, frame } = fixture({
+    freshScene: async () => {
+      looks++
+      return frame({ event: '失败' })
+    },
+  })
+  t.after(() => runtime.close())
+  runtime.configure({ ...prefs, frequency: 'quiet' })
+  await runtime.onScene(frame({ event: '', summary: '游戏中' }))
+  await runtime.message('输了么')
+  assert.equal(looks, 1)
+})
