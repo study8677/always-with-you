@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { groundedReply, instantReply } from '../src/perception/grounding'
+import { groundedReply, instantReply, needsEyes } from '../src/perception/grounding'
 import { defaults, type ChatInput } from '../src/shared'
 import { updateSettings } from '../src/settings'
 const ask: ChatInput = {
@@ -55,4 +55,13 @@ test('named games need an explicit outcome and consistent score before answering
   assert.equal(answer('失败，我方6:6对手'), undefined)
   assert.equal(answer('预测胜利，我方8:3对手'), undefined)
   assert.equal(answer('获胜，我方8:3对手', '对手获胜'), undefined)
+})
+
+test('equivalent result endings keep the same current and historical intent', () => {
+  for (const verb of ['赢了', '输了']) {
+    for (const ending of ['吗', '么', '没']) {
+      assert.equal(needsEyes(verb + ending), true)
+      assert.equal(needsEyes('昨天' + verb + ending), false)
+    }
+  }
 })

@@ -37,7 +37,7 @@ export function groundedReply(input: ChatInput, candidate: string): string | und
 
 export function needsEyes(text: string) {
   if (/昨天|上周|上次|还记得|以前/.test(text)) return false
-  return /屏幕|画面|比赛结果|结算|比分|几比几|什么游戏|看一眼|看[到见看]|输赢|赢了[吗没]|输了[吗没]|怎么了|发生了什么|这是|这个|那波|这波|刚[刚才]|现在.{0,10}(什么|哪|几|多少|情况)|结果.{0,5}[?？吗呢呀么]|did (we|i) win|what happened|screen/i.test(
+  return /屏幕|画面|比赛结果|结算|比分|几比几|什么游戏|看一眼|看[到见看]|输赢|[赢输]了[吗么没]|怎么了|发生了什么|这是|这个|那波|这波|刚[刚才]|现在.{0,10}(什么|哪|几|多少|情况)|结果.{0,5}[?？吗呢呀么]|did (we|i) win|what happened|screen/i.test(
     text,
   )
 }
