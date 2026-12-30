@@ -14,6 +14,7 @@ export function sessionControl(raw: string, name: string): Control | undefined {
   const simplified: Record<string, string> = {
     請: '请',
     別: '别',
+    擾: '扰',
     動: '动',
     說: '说',
     話: '话',
@@ -31,7 +32,7 @@ export function sessionControl(raw: string, name: string): Control | undefined {
     兩: '两',
   }
   words = words
-    .replace(/[請別動說話靜會兒記條剛這鐘續復現兩]/g, (c) => simplified[c])
+    .replace(/[請別擾動說話靜會兒記條剛這鐘續復現兩]/g, (c) => simplified[c])
     .replace(/^请?(?:你)?/, '')
 
   if (/^(?:先)?(?:别|不要|不用)(?:再)?主动(?:说话|聊天|聊|搭话|开口|找我聊天)(?:了)?$/.test(words)) {
